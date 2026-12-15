@@ -13,7 +13,7 @@ library(scrutiny)
 if (!"data_type" %in% names(formals(scrutiny::grim))) {
   stop(
     "This app needs scrutiny 1.0.0 or later. Install it with ",
-    "remotes::install_github(\"lhdjung/scrutiny\")."
+    "install.packages(\"scrutiny\")."
   )
 }
 
@@ -24,7 +24,8 @@ source("scripts/functions.R")
 # # Deploy like this:
 # rsconnect::deployApp(
 #   appName = "scrutiny",
-#   account = "errors"
+#   account = "errors",
+#   appFiles = c("app.R", "scripts/functions.R", "www")
 # )
 
 # Define UI ---------------------------------------------------------------
