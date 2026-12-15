@@ -4,7 +4,7 @@
 
 <!-- badges: end -->
 
-This repo contains the source code of the [**error detection webapp**](https://lukasjung.shinyapps.io/shiny_scrutiny/). It's a Shiny app that leverages the R package [scrutiny](https://lhdjung.github.io/scrutiny/) for error detection in science.
+This repo contains the source code of the [**error detection webapp**](https://errors.shinyapps.io/scrutiny/). It's a Shiny app that leverages the R package [scrutiny](https://lhdjung.github.io/scrutiny/) for error detection in science.
 
 Run the app locally using this R code:
 
