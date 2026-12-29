@@ -1184,7 +1184,8 @@ server <- function(input, output, session) {
 
   # Every other setting shows in the results themselves.
   test_settings <- reactive({
-    list(rounding = rounding_method(), data_type = "integer")
+    # Not just `rounding`, which would overwrite an uploaded column of that name.
+    list(test_rounding = rounding_method(), data_type = "integer")
   })
 
   # The name of a downloaded file will be "<input file name (without

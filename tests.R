@@ -884,6 +884,17 @@ testServer(shinyAppFile("app.R"), {
   session$setInputs(sd = "")
   check("...until the other role is cleared", tested_df()$x[1] == 1.2)
 
+  # The app's own settings must not replace an uploaded column.
+  own_rounding <- csv(c("x,n,rounding", "4.10,25,half-up"))
+  do.call(
+    session$setInputs,
+    modifyList(base, list(input_df = upload(own_rounding)))
+  )
+  check("an uploaded `rounding` column survives the download", {
+    df <- read.csv(output$download_consistency_test)
+    df$rounding == "half-up" && df$test_rounding == "up_or_down"
+  })
+
   # Case numbers are rows of the upload, also after rows were excluded.
   gaps <- csv(c("label,x,n", "a,,25", "b,5.30,40", "c,,10", "d,4.10,25"))
   do.call(session$setInputs, modifyList(base, list(input_df = upload(gaps))))
@@ -910,7 +921,7 @@ testServer(shinyAppFile("app.R"), {
     all(vapply(files, FUN.VALUE = TRUE, \(file) {
       df <- read.csv(file)
       all(
-        df$rounding == "down",
+        df$test_rounding == "down",
         df$data_type == "integer",
         df$app_version == app_version,
         df$scrutiny_version == as.character(packageVersion("scrutiny"))
@@ -924,7 +935,7 @@ testServer(shinyAppFile("app.R"), {
   )
   check(
     "a download can be uploaded and tested again",
-    all(read.csv(output$download_consistency_test)$rounding == "up")
+    all(read.csv(output$download_consistency_test)$test_rounding == "up")
   )
 
   # GRIMMER at a large sample size is no pass either.
