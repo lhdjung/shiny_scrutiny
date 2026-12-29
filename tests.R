@@ -926,6 +926,22 @@ testServer(shinyAppFile("app.R"), {
       identical(tested_df()$consistency, c(FALSE, TRUE))
   )
 
+  items_text <- csv(c("x;n;k", "4,10;25;4.0", "5,30;40;2.0"))
+  do.call(
+    session$setInputs,
+    modifyList(base, list(input_df = upload(items_text), items_col = "k"))
+  )
+  check(
+    "so are items as 4.0",
+    identical(testable_data()$items_averaged, c(4L, 2L))
+  )
+  words <- csv(c("x,n,k", "4.10,25,four", "5.30,40,2"))
+  do.call(session$setInputs, list(input_df = upload(words)))
+  check(
+    "items in words are still refused",
+    str_detect(fail_msg(testable_data()), "must be a numeric column")
+  )
+
   # One column for two roles kept the previous results on screen, unexplained.
   # `silent()` can't tell: a cancelled output passes it, too.
   twice <- csv(c("mean,stdev,n", "4.10,1.20,25", "5.30,0.80,40"))

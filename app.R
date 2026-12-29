@@ -763,6 +763,13 @@ server <- function(input, output, session) {
           )
         ))
         items <- df[[items_col_name]]
+        # Text like 4.0 in a file with decimal commas, as with `n` below.
+        if (is.character(items)) {
+          items_num <- suppressWarnings(as.numeric(items))
+          if (identical(is.na(items_num), is.na(items))) {
+            items <- items_num
+          }
+        }
         validate(need(
           is.numeric(items),
           paste0(
