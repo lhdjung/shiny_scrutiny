@@ -7,6 +7,9 @@ library(readr)
 library(stringr)
 library(janitor)
 library(scrutiny)
+# For debit_plot(). scrutiny only suggests it, so it is neither installed nor
+# deployed along with scrutiny unless it is named here.
+library(ggrepel)
 
 # Checked by feature, not version: development builds of 1.0.0 still lacked
 # `data_type`, which every test now requires.

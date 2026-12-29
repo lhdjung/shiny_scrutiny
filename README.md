@@ -10,8 +10,8 @@ Run the app locally using this R code:
 
 ```
 install.packages(c(
-  "shiny", "bslib", "DT", "dplyr", "ggplot2", "janitor", "readr", "rlang",
-  "scrutiny", "stringr"
+  "shiny", "bslib", "DT", "dplyr", "ggplot2", "ggrepel", "janitor", "readr",
+  "rlang", "scrutiny", "stringr"
 ))
 shiny::runGitHub("shiny_scrutiny", "lhdjung")
 ```

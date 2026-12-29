@@ -601,7 +601,18 @@ testServer(shinyAppFile("app.R"), {
   )
 
   # The sequence plot only needs one precision where the plot draws one.
-  plots <- function(expr) !inherits(tryCatch(expr, error = identity), "error")
+  plots <- function(expr) {
+    tryCatch(
+      {
+        expr
+        TRUE
+      },
+      error = function(e) {
+        message("Plot failed: ", conditionMessage(e))
+        FALSE
+      }
+    )
+  }
   sd_mix <- csv(c("x,sd,n", "4.10,1.20,25", "4.13,1.2,26"))
   do.call(
     session$setInputs,
