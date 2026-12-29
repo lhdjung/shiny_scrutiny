@@ -746,20 +746,21 @@ server <- function(input, output, session) {
       if (!uses_items() || !items_col_active()) {
         items <- effective_items()
       } else {
+        # First, because a key column was renamed and would not be found.
+        validate(need(
+          !items_col_name %in% unlist(chosen_cols()[c("x", "sd", "n")]),
+          paste0(
+            "ERROR: The \"",
+            items_col_name,
+            "\" column can't be the items column as well."
+          )
+        ))
         validate(need(
           items_col_name %in% names(df),
           paste0(
             "ERROR: Items column \"",
             items_col_name,
             "\" not found in the data."
-          )
-        ))
-        validate(need(
-          !items_col_name %in% c("x", "sd", "n"),
-          paste0(
-            "ERROR: The \"",
-            items_col_name,
-            "\" column can't be the items column as well."
           )
         ))
         items <- df[[items_col_name]]

@@ -957,6 +957,11 @@ testServer(shinyAppFile("app.R"), {
   )
   session$setInputs(sd = "")
   check("...until the other role is cleared", tested_df()$x[1] == 1.2)
+  session$setInputs(items_col = "stdev")
+  check(
+    "a renamed key column as the items column is explained, too",
+    str_detect(fail_msg(testable_data()), "\"stdev\" column can't be the items")
+  )
 
   # "(none)" was ignored if the file had a column by the key's own name.
   named_like_keys <- csv(c("x,sd,n", "4.10,1.20,25"))
