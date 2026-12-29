@@ -503,9 +503,7 @@ server <- function(input, output, session) {
     )
     # Otherwise, the duplicate summaries fail on an empty table.
     validate(need(nrow(out) > 0L, "ERROR: The file has no data rows."))
-    # A semicolon file is taken to be European (comma decimal mark). Others are
-    # if their values say so, or 4,10 would be read as 410.
-    list(df = out, is_european = delim == ";" || has_decimal_commas(out))
+    list(df = out, is_semicolon = delim == ";")
   })
 
   # The upload or, optionally, the example `pigs5` data:
@@ -519,7 +517,7 @@ server <- function(input, output, session) {
       pigs5,
       across(c(x, sd), \(col) formatC(col, format = "f", digits = 2))
     )
-    list(df = out, is_european = FALSE)
+    list(df = out, is_semicolon = FALSE)
   })
 
   # Offer the columns of the upload in the sidebar, preselecting "x" etc. Only a
@@ -544,7 +542,6 @@ server <- function(input, output, session) {
   # Rename the chosen columns and give each column its type:
   user_data <- reactive({
     out <- raw_data()$df
-    is_european <- raw_data()$is_european
 
     # Without this, the second key would look like a leftover choice below, and
     # the results of the previous one would stay on screen.
@@ -585,22 +582,42 @@ server <- function(input, output, session) {
 
     # `x` and `sd` stay as uploaded; everything else gets its natural type.
     if (!input$use_example_data_pigs5) {
+      cols_precise <- intersect(c("x", "sd"), names(out))
+      cols_other <- setdiff(names(out), cols_precise)
+      # Is the file European (comma decimal mark)? The means and SDs tell best.
+      # A semicolon file is, unless they only show points. Others are if they
+      # show commas, or 4,10 would be read as 410. The other columns only count
+      # if the means and SDs show neither: a "3,12" there may be anything.
+      values_precise <- unlist(out[cols_precise], use.names = FALSE)
+      shows_comma <- any(str_detect(values_precise, ","), na.rm = TRUE)
+      shows_point <- any(str_detect(values_precise, "\\.\\d"), na.rm = TRUE)
+      is_european <- if (raw_data()$is_semicolon) {
+        shows_comma || !shows_point
+      } else if (shows_comma || shows_point) {
+        has_decimal_commas(out[cols_precise])
+      } else {
+        has_decimal_commas(out)
+      }
       loc <- if (is_european) {
-        # Not ".": in a semicolon file with dot decimals, a column outside `x`
-        # and `sd` (which stay text) would read 4.10 as 410. Such values stay
-        # text instead; `n` gets its thousands separators removed below.
+        # Not ".": a column that has points after all would read 4.10 as 410.
+        # Such values stay text instead; `n` gets its thousands separators
+        # removed below.
         locale(decimal_mark = ",", grouping_mark = "'")
       } else {
         default_locale()
       }
       # A sample size is whole, so "1.200" in a European file can only be 1200.
-      # Only full groups of three: "40.0" is not one.
-      if (is_european && "n" %in% names(out)) {
-        grouped <- str_detect(out$n, "^\\d{1,3}(\\.\\d{3})+$") %in% TRUE
-        out$n[grouped] <- str_remove_all(out$n[grouped], fixed("."))
+      # Only full groups of three: "40.0" is not one. "1,000" is 1000 as well,
+      # unless the means or SDs have commas: then it is a 1 with three decimals.
+      if ((is_european || raw_data()$is_semicolon) && "n" %in% names(out)) {
+        mark <- if (shows_comma) "\\." else "[.,]"
+        grouped <- str_detect(
+          out$n,
+          paste0("^[1-9]\\d{0,2}(", mark, "\\d{3})+$")
+        ) %in%
+          TRUE
+        out$n[grouped] <- str_remove_all(out$n[grouped], mark)
       }
-      cols_precise <- intersect(c("x", "sd"), names(out))
-      cols_other <- setdiff(names(out), cols_precise)
       if (length(cols_other) > 0L) {
         out[cols_other] <- suppressMessages(type_convert(
           out[cols_other],

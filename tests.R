@@ -453,6 +453,35 @@ testServer(shinyAppFile("app.R"), {
     identical(user_data()$n, c(1200L, 40L))
   )
 
+  # Whole percentages show no decimal mark, so a "3,12" elsewhere made the file
+  # look European. Sample sizes of 1,000 were then read as 1 and flagged.
+  stray <- csv(c("x,n,refs", "45,\"1,000\",\"3,12\"", "46,\"2,000\",4"))
+  do.call(
+    session$setInputs,
+    modifyList(
+      base,
+      list(input_df = upload(stray), mean_percent = "Percentage")
+    )
+  )
+  check(
+    "a comma elsewhere doesn't turn n = 1,000 into 1",
+    identical(user_data()$n, c(1000L, 2000L)) && all(tested_df()$consistency)
+  )
+  # Nor does it decide how a mean is read that could be 1200 or 1.2.
+  stray_x <- csv(c("x,n,refs", "\"1,200\",25,\"3,12\""))
+  do.call(session$setInputs, modifyList(base, list(input_df = upload(stray_x))))
+  check(
+    "an ambiguous mean is refused, not guessed",
+    inherits(tryCatch(testable_data(), error = identity), "shiny.silent.error")
+  )
+  # With decimal commas in the means, 25,000 is a 25 with three decimals.
+  three <- csv(c("x\tn", "0,412\t25,000", "4,100\t1.200"), ".tsv")
+  do.call(session$setInputs, modifyList(base, list(input_df = upload(three))))
+  check(
+    "n follows the decimal mark of the means",
+    identical(user_data()$n, c(25L, 1200L))
+  )
+
   # Items only apply where the sidebar shows them. A value left in the hidden
   # field must not inflate `n` for percentages.
   pct <- csv(c("x,n,k", "10.4,23,5"))
@@ -680,6 +709,22 @@ testServer(shinyAppFile("app.R"), {
     "the upload itself keeps the zeros",
     identical(user_data()$x[1], "5.30")
   )
+  # The other column stayed text if the file was wrongly taken to be European:
+  # due to its semicolons, or to one comma where all points could be thousands.
+  for (lines in list(
+    semicolon = c("x;n;other", "4.10;25;4.10", "5.30;40;5.30"),
+    comma = c("x,n,other,refs", "4.120,25,4.120,\"2,45\"", "3.455,40,3.455,7")
+  )) {
+    do.call(
+      session$setInputs,
+      modifyList(base, list(input_df = upload(csv(lines))))
+    )
+    pairs <- duplicate_count_colpair_df()
+    check(
+      paste("duplicates are found despite a misleading", lines[1]),
+      shared("x", "other") == 2L
+    )
+  }
 
   # The delimiter comes from the header, not from readr's guess, which failed
   # on these, or from a bare ";" test, which read the TSV as European.
@@ -872,8 +917,8 @@ testServer(shinyAppFile("app.R"), {
     testable_data()$n == 29 && tested_df()$consistency
   )
 
-  # In a semicolon file, 25.0 stays text. It was a raw error.
-  n_text <- csv(c("x;sd;n", "4.10;1.20;25.0", "5.30;0.80;40.0"))
+  # With decimal commas, 25.0 stays text. It was a raw error.
+  n_text <- csv(c("x;sd;n", "4,10;1,20;25.0", "5,30;0,80;40.0"))
   do.call(session$setInputs, modifyList(base, list(input_df = upload(n_text))))
   check(
     "n as 25.0 in a semicolon file is tested",
