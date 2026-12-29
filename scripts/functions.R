@@ -2,7 +2,7 @@
 
 # Shown in the title and recorded in downloads. Raise it with every change that
 # can alter a verdict.
-app_version <- "0.4.0"
+app_version <- "0.4.1"
 
 # Consistency testing -----------------------------------------------------
 
