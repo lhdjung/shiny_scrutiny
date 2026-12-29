@@ -897,6 +897,24 @@ testServer(shinyAppFile("app.R"), {
   session$setInputs(sd = "")
   check("...until the other role is cleared", tested_df()$x[1] == 1.2)
 
+  # Beyond n = 95, two decimal places pass GRIM anyway. They counted as hits.
+  near_100 <- csv(c("x,n", "4.17,97"))
+  do.call(
+    session$setInputs,
+    modifyList(base, list(input_df = upload(near_100)))
+  )
+  shown <- filter(results_seq_display(), Variable == "N")$Consistency
+  check(
+    "some neighbors of n = 97 are not testable",
+    sum(startsWith(shown, "Not testable")) == 4L
+  )
+  check(
+    "untestable neighbors are no hits",
+    df_audit_seq()$hits_n == sum(shown == "Consistent") &&
+      df_audit_seq()$hits_total == 16L &&
+      df_audit_seq()$diff_n_down == -2L
+  )
+
   # The app's own settings must not replace an uploaded column.
   own_rounding <- csv(c("x,n,rounding", "4.10,25,half-up"))
   do.call(

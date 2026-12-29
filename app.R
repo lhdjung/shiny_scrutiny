@@ -309,8 +309,8 @@ ui <- page_navbar(
       card(
         card_header_help(
           "Visualization of dispersed sequences",
-          "Blue: consistent, red: inconsistent. The cross pattern emerges \
-          because values are varied up and down along both axes.
+          "Blue: consistent or not testable, red: inconsistent. The cross \
+          pattern emerges because values are varied up and down along both axes.
           For GRIM and GRIMMER, the grey background flags all combinations \
           of mean and sample size that fail GRIM, whether present in the \
           data or not."
@@ -325,7 +325,8 @@ ui <- page_navbar(
       card_header_help(
         "Summary of dispersed sequences",
         "A \"hit\" is a consistent value set found by varying the \
-        inconsistent numbers above. \"Hits for\" a variable \
+        inconsistent numbers above. Those that are not testable don't count, \
+        because they would pass anyway. \"Hits for\" a variable \
         are those found by varying that variable. \"Least step difference\" \
         is the minimum number of steps between the reported values \
         of a variable and the nearby consistent ones. \
@@ -1079,7 +1080,13 @@ server <- function(input, output, session) {
   df_audit_seq <- reactive({
     parts <- tested_seq_parts()
     cases <- unlist(lapply(parts$case, unique))
-    bind_rows(lapply(parts$out, audit)) |>
+    # An untestable value set passes whatever the values, so it is no hit. Not
+    # NA, from which audit() would conclude that the number of hits is unknown.
+    audits <- lapply(parts$out, function(part) {
+      part$consistency[is_untestable(part)] <- FALSE
+      audit(part)
+    })
+    bind_rows(audits) |>
       mutate(case = cases, .before = 1L) |>
       arrange(case)
   })
