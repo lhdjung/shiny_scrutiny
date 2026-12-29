@@ -69,6 +69,16 @@ ui <- page_navbar(
             each mean, choose it here. It is used per row when testing \
             means with GRIM or GRIMMER, instead of \"Items averaged per \
             score\"."
+          ),
+        selectInput(
+          "decimal_mark",
+          "Decimal mark:",
+          choices = c("Detect", "Point", "Comma")
+        ) |>
+          tooltip(
+            "Only matters for numbers like \"1,200\" or \"1.200\", which can \
+            be read as 1.2 or as 1200. If the data don't show which one is \
+            right, \"Detect\" asks you to choose."
           )
       )
     ),
@@ -503,7 +513,7 @@ server <- function(input, output, session) {
     )
     # Otherwise, the duplicate summaries fail on an empty table.
     validate(need(nrow(out) > 0L, "ERROR: The file has no data rows."))
-    list(df = out, is_semicolon = delim == ";")
+    list(df = out, delim = delim)
   })
 
   # The upload or, optionally, the example `pigs5` data:
@@ -517,7 +527,7 @@ server <- function(input, output, session) {
       pigs5,
       across(c(x, sd), \(col) formatC(col, format = "f", digits = 2))
     )
-    list(df = out, is_semicolon = FALSE)
+    list(df = out)
   })
 
   # Offer the columns of the upload in the sidebar, preselecting "x" etc. Only a
@@ -582,53 +592,52 @@ server <- function(input, output, session) {
 
     # `x` and `sd` stay as uploaded; everything else gets its natural type.
     if (!input$use_example_data_pigs5) {
-      cols_precise <- intersect(c("x", "sd"), names(out))
-      cols_other <- setdiff(names(out), cols_precise)
-      # Is the file European (comma decimal mark)? The means and SDs tell best.
-      # A semicolon file is, unless they only show points. Others are if they
-      # show commas, or 4,10 would be read as 410. The other columns only count
-      # if the means and SDs show neither: a "3,12" there may be anything.
-      values_precise <- unlist(out[cols_precise], use.names = FALSE)
-      shows_comma <- any(str_detect(values_precise, ","), na.rm = TRUE)
-      shows_point <- any(str_detect(values_precise, "\\.\\d"), na.rm = TRUE)
-      is_european <- if (raw_data()$is_semicolon) {
-        shows_comma || !shows_point
-      } else if (shows_comma || shows_point) {
-        has_decimal_commas(out[cols_precise])
-      } else {
-        has_decimal_commas(out)
-      }
-      loc <- if (is_european) {
-        # Not ".": a column that has points after all would read 4.10 as 410.
-        # Such values stay text instead; `n` gets its thousands separators
-        # removed below.
-        locale(decimal_mark = ",", grouping_mark = "'")
-      } else {
-        default_locale()
-      }
-      # A sample size is whole, so "1.200" in a European file can only be 1200.
-      # Only full groups of three: "40.0" is not one. "1,000" is 1000 as well,
-      # unless the means or SDs have commas: then it is a 1 with three decimals.
-      if ((is_european || raw_data()$is_semicolon) && "n" %in% names(out)) {
-        mark <- if (shows_comma) "\\." else "[.,]"
-        grouped <- str_detect(
-          out$n,
-          paste0("^[1-9]\\d{0,2}(", mark, "\\d{3})+$")
-        ) %in%
-          TRUE
-        out$n[grouped] <- str_remove_all(out$n[grouped], mark)
-      }
-      if (length(cols_other) > 0L) {
-        out[cols_other] <- suppressMessages(type_convert(
-          out[cols_other],
-          locale = loc
-        ))
-      }
-      if (is_european) {
-        out <- mutate(
-          out,
-          across(all_of(cols_precise), \(col) str_replace(col, ",", "."))
+      delim <- raw_data()$delim
+      cols_key <- intersect(
+        c(names(chosen)[nzchar(chosen)], chosen_cols()$items_col),
+        names(out)
+      )
+      mark <- unname(c(Point = ".", Comma = ",")[input$decimal_mark])
+      if (is.na(mark)) {
+        # A wrong guess can flip a verdict, so the user has to choose unless the
+        # tested columns show the mark. Even then, a sample size like 1.000 may
+        # be either 1 or 1000.
+        mark <- detect_decimal_mark(out[cols_key], delim)
+        values <- unlist(out[cols_key], use.names = FALSE)
+        counts <- unlist(
+          out[setdiff(cols_key, c("x", "sd"))],
+          use.names = FALSE
         )
+        unclear <- if (is.na(mark)) {
+          values[is_ambiguous(values)]
+        } else {
+          counts[is_ambiguous(counts, mark)]
+        }
+        if (length(unclear) > 0L) {
+          validate(ambiguous_message(unclear))
+        }
+        # The other columns are not tested, so here, a guess will do.
+        mark <- coalesce(
+          mark,
+          detect_decimal_mark(out, delim),
+          if (delim == ";") "," else "."
+        )
+      }
+      plain <- out
+      plain[] <- lapply(out, plain_numbers, mark = mark)
+      cols_precise <- intersect(c("x", "sd"), names(out))
+      out[cols_precise] <- plain[cols_precise]
+      cols_other <- setdiff(names(out), cols_precise)
+      if (length(cols_other) > 0L) {
+        # No commas are left in numbers. By default, readr would drop those in
+        # "1,2,3" and read 123.
+        typed <- suppressMessages(type_convert(
+          plain[cols_other],
+          locale = locale(grouping_mark = "'")
+        ))
+        # Text, such as notes, stays as uploaded.
+        typed <- select(typed, !where(is.character))
+        out[names(typed)] <- typed
       }
     }
 
@@ -636,9 +645,11 @@ server <- function(input, output, session) {
   })
 
   # A new upload means the user wants to see it, not the example data, which
-  # would otherwise keep silently taking precedence.
+  # would otherwise keep silently taking precedence. A decimal mark chosen for
+  # the last file says nothing about this one.
   observeEvent(input$input_df, {
     updateCheckboxInput(session, "use_example_data_pigs5", value = FALSE)
+    updateSelectInput(session, "decimal_mark", selected = "Detect")
   })
 
   name_input_file <- reactive({
@@ -764,13 +775,6 @@ server <- function(input, output, session) {
           )
         ))
         items <- df[[items_col_name]]
-        # Text like 4.0 in a file with decimal commas, as with `n` below.
-        if (is.character(items)) {
-          items_num <- suppressWarnings(as.numeric(items))
-          if (identical(is.na(items_num), is.na(items))) {
-            items <- items_num
-          }
-        }
         validate(need(
           is.numeric(items),
           paste0(
@@ -832,8 +836,7 @@ server <- function(input, output, session) {
         quote_values(bad_n)
       )
     ))
-    # Accepted as whole, so make it whole: it may have a floating-point artefact,
-    # or be text, like 25.0 in a semicolon file.
+    # Accepted as whole, so make it whole: it may have a floating-point artefact.
     if (!is.integer(df$n)) {
       df$n <- round(n_num)
     }
@@ -1179,7 +1182,7 @@ server <- function(input, output, session) {
   # `x` and `sd` are kept as text for their trailing zeros, but every other
   # column was typed on upload, which drops them. Compared as strings, "5.30"
   # in `x` would then never match 5.3 elsewhere. Type them the same way here.
-  # (European decimal marks in `x` / `sd` are already normalised to ".".)
+  # (Decimal commas in `x` / `sd` are already normalised to points.)
   duplicate_data <- reactive({
     df <- user_data()
     cols <- intersect(c("x", "sd"), names(df))

@@ -364,16 +364,74 @@ is_whole_number <- function(x, tolerance = .Machine$double.eps^0.5) {
   abs(x - round(x)) < tolerance
 }
 
-# Does a file use decimal commas? A comma followed by exactly three digits could
-# also group thousands ("1,200"), so it only counts after a zero or nothing.
-# Any decimal point says no, unless it could group thousands itself: 1.200 could,
-# but 0.812 couldn't.
-has_decimal_commas <- function(df) {
+# A single comma or point before exactly three digits: "1,200" may be 1200 or 1.2.
+# "0,812" can only be a decimal.
+is_ambiguous <- function(values, marks = ".,") {
+  str_detect(values, paste0("^[-+]?[1-9]\\d{0,2}[", marks, "]\\d{3}$")) %in%
+    TRUE
+}
+
+# Can a number only be read with a decimal point? True of "4.10" and "1,234.5",
+# but also of "1,234,567".
+needs_point <- function(values) {
+  thousands <- "[1-9]\\d{0,2}(,\\d{3})"
+  pattern <- paste0(
+    "^[-+]?(\\d*\\.\\d+|",
+    thousands,
+    "+\\.\\d+|",
+    thousands,
+    "{2,})$"
+  )
+  str_detect(values, pattern) %in% TRUE & !is_ambiguous(values)
+}
+
+swap_marks <- function(values) chartr(".,", ",.", values)
+
+# The decimal mark that the numbers in a data frame show, or NA if they show none
+# or both. Where commas separate the columns, nobody groups thousands by points,
+# so that even 4.120 shows one.
+detect_decimal_mark <- function(df, delim = "") {
   values <- unlist(df, use.names = FALSE)
-  comma <- str_detect(values, "^[-+]?(\\d*,(\\d{1,2}|\\d{4,})|0?,\\d{3})$")
-  point <- str_detect(values, "^[-+]?\\d*\\.\\d+$") &
-    !str_detect(values, "^[1-9]\\d{0,2}(\\.\\d{3})+$")
-  any(comma, na.rm = TRUE) && !any(point, na.rm = TRUE)
+  point <- any(needs_point(values)) ||
+    (delim == "," && any(is_ambiguous(values, ".")))
+  comma <- any(needs_point(swap_marks(values)))
+  if (point == comma) {
+    NA_character_
+  } else if (point) {
+    "."
+  } else {
+    ","
+  }
+}
+
+# Numbers as R writes them, but still as text: a decimal point and no thousands
+# separators. `mark` only decides the ambiguous ones. Other text is left alone.
+plain_numbers <- function(values, mark) {
+  ambiguous <- is_ambiguous(values)
+  has_comma <- needs_point(swap_marks(values)) | (ambiguous & mark == ",")
+  has_point <- needs_point(values) | (ambiguous & mark == ".")
+  values[has_comma] <- swap_marks(values[has_comma])
+  is_number <- has_comma | has_point
+  values[is_number] <- str_remove_all(values[is_number], ",")
+  values
+}
+
+ambiguous_message <- function(values) {
+  example <- values[1L]
+  decimal <- as.numeric(str_replace(example, ",", "."))
+  thousands <- as.numeric(str_remove(example, "[.,]"))
+  has_point <- str_detect(example, fixed("."))
+  paste0(
+    "ERROR: These numbers can be read in two ways: ",
+    quote_values(values),
+    ". With a decimal point, \"",
+    example,
+    "\" is ",
+    if (has_point) decimal else thousands,
+    ". With a decimal comma, it is ",
+    if (has_point) thousands else decimal,
+    ". Choose the decimal mark on the \"Data upload\" page."
+  )
 }
 
 # Double columns holding only whole numbers display better as integers. Only
