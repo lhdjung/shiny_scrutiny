@@ -64,6 +64,8 @@ result_labels <- function(percent) {
 # user's other columns can clash with a label, such as "N" with `n`.
 rename_after_testing <- function(df, percent, case = NULL) {
   df$data_type <- NULL
+  # An uploaded one is worth keeping. It was set aside before testing.
+  names(df)[names(df) == ".data_type"] <- "data_type"
   if (!is.null(case)) {
     df <- as_tibble(c(list(case = case), as.list(df)), .name_repair = "minimal")
   }
@@ -307,7 +309,7 @@ write_download <- function(df, file, settings = list()) {
     clean_names() |>
     mutate(
       !!!settings,
-      app_version = .env$app_version,
+      scrutiny_app_version = .env$app_version,
       scrutiny_version = as.character(utils::packageVersion("scrutiny"))
     ) |>
     write_csv(file)

@@ -983,14 +983,22 @@ testServer(shinyAppFile("app.R"), {
   )
 
   # The app's own settings must not replace an uploaded column.
-  own_rounding <- csv(c("x,n,rounding", "4.10,25,half-up"))
+  own_settings <- csv(c(
+    "x,n,rounding,data_type,app_version",
+    "4.10,25,half-up,likert,7"
+  ))
   do.call(
     session$setInputs,
-    modifyList(base, list(input_df = upload(own_rounding)))
+    modifyList(base, list(input_df = upload(own_settings)))
   )
-  check("an uploaded `rounding` column survives the download", {
+  check("uploaded columns named like a setting survive the download", {
     df <- read.csv(output$download_consistency_test)
-    df$rounding == "half-up" && df$test_rounding == "up_or_down"
+    df$rounding == "half-up" &&
+      df$test_rounding == "up_or_down" &&
+      df$data_type == "likert" &&
+      df$test_data_type == "integer" &&
+      df$app_version == 7 &&
+      df$scrutiny_app_version == app_version
   })
 
   # Case numbers are rows of the upload, also after rows were excluded.
@@ -1020,8 +1028,8 @@ testServer(shinyAppFile("app.R"), {
       df <- read.csv(file)
       all(
         df$test_rounding == "down",
-        df$data_type == "integer",
-        df$app_version == app_version,
+        df$test_data_type == "integer",
+        df$scrutiny_app_version == app_version,
         df$scrutiny_version == as.character(packageVersion("scrutiny"))
       )
     }))

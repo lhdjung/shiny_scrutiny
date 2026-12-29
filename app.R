@@ -795,10 +795,12 @@ server <- function(input, output, session) {
         "reason",
         "digits_x",
         "digits_sd",
-        "items_averaged",
-        "data_type"
+        "items_averaged"
       ))
     )
+    # This one can't be recomputed: it is the user's own. Set aside, because
+    # scrutiny adds one, until rename_after_testing().
+    names(df)[names(df) == "data_type"] <- ".data_type"
     if (!is.null(items)) {
       df$items_averaged <- as.integer(round(items))
     }
@@ -1230,8 +1232,9 @@ server <- function(input, output, session) {
 
   # Every other setting shows in the results themselves.
   test_settings <- reactive({
-    # Not just `rounding`, which would overwrite an uploaded column of that name.
-    list(test_rounding = rounding_method(), data_type = "integer")
+    # Not just `rounding` etc., which would overwrite an uploaded column of that
+    # name.
+    list(test_rounding = rounding_method(), test_data_type = "integer")
   })
 
   # The name of a downloaded file will be "<input file name (without
