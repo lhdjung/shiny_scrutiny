@@ -708,11 +708,14 @@ server <- function(input, output, session) {
       c("x", "sd", "n")
     }
     df <- user_data()
+    # A column that happens to be named "x" doesn't count if "(none)" is chosen.
+    is_chosen <- nzchar(unlist(chosen_cols()[required_cols]))
+    cols_missing <- required_cols[!is_chosen | !required_cols %in% names(df)]
     validate(need(
-      all(required_cols %in% names(df)),
+      length(cols_missing) == 0L,
       paste0(
         "ERROR: This test needs a \"",
-        paste(setdiff(required_cols, names(df)), collapse = "\" and a \""),
+        paste(cols_missing, collapse = "\" and a \""),
         "\" column. Choose it on the \"Data upload\" page."
       )
     ))

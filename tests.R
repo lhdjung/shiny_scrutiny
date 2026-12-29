@@ -897,6 +897,28 @@ testServer(shinyAppFile("app.R"), {
   session$setInputs(sd = "")
   check("...until the other role is cleared", tested_df()$x[1] == 1.2)
 
+  # "(none)" was ignored if the file had a column by the key's own name.
+  named_like_keys <- csv(c("x,sd,n", "4.10,1.20,25"))
+  do.call(
+    session$setInputs,
+    modifyList(base, list(input_df = upload(named_like_keys), x = "", sd = ""))
+  )
+  check(
+    "an `x` column isn't tested if none is chosen",
+    str_detect(fail_msg(tested_df()), "needs a \"x\" column")
+  )
+  check(
+    "...but stays in the data",
+    identical(names(user_data()), c("x", "sd", "n"))
+  )
+  session$setInputs(x = "x")
+  check("GRIM needs no SD column", isFALSE(tested_df()$consistency))
+  session$setInputs(name_test = "GRIMMER")
+  check(
+    "GRIMMER does, and an `sd` column that isn't chosen won't do",
+    str_detect(fail_msg(tested_df()), "needs a \"sd\" column")
+  )
+
   # Beyond n = 95, two decimal places pass GRIM anyway. They counted as hits.
   near_100 <- csv(c("x,n", "4.17,97"))
   do.call(
