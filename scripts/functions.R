@@ -364,12 +364,13 @@ is_whole_number <- function(x, tolerance = .Machine$double.eps^0.5) {
 
 # Does a file use decimal commas? A comma followed by exactly three digits could
 # also group thousands ("1,200"), so it only counts after a zero or nothing.
-# Any decimal point says no, unless it could group thousands itself.
+# Any decimal point says no, unless it could group thousands itself: 1.200 could,
+# but 0.812 couldn't.
 has_decimal_commas <- function(df) {
   values <- unlist(df, use.names = FALSE)
   comma <- str_detect(values, "^[-+]?(\\d*,(\\d{1,2}|\\d{4,})|0?,\\d{3})$")
   point <- str_detect(values, "^[-+]?\\d*\\.\\d+$") &
-    !str_detect(values, "^\\d{1,3}(\\.\\d{3})+$")
+    !str_detect(values, "^[1-9]\\d{0,2}(\\.\\d{3})+$")
   any(comma, na.rm = TRUE) && !any(point, na.rm = TRUE)
 }
 

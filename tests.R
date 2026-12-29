@@ -103,6 +103,10 @@ check(
   "1.200 doesn't: it may be thousands",
   has_decimal_commas(tibble(a = c("4,10", "1.200")))
 )
+check(
+  "0.812 does: it can't be thousands",
+  !has_decimal_commas(tibble(a = c("2,45", "4.120", "0.812")))
+)
 
 # GRIMMER can't fail an ordinary SD at n = 5000, but still an impossible one.
 large <- grimmer_map(
