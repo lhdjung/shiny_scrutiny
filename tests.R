@@ -604,6 +604,13 @@ testServer(shinyAppFile("app.R"), {
     )
   )
 
+  all_big <- csv(c("x,n", "4.2,1000"))
+  do.call(session$setInputs, modifyList(base, list(input_df = upload(all_big))))
+  check(
+    "without testable rows, the sequences don't call them consistent",
+    fail_msg(tested_df_seq()) == "No inconsistent cases to disperse from."
+  )
+
   # Sequences step at each row's own precision, not the finest in the data.
   steps <- csv(c("x,n", "4.10,25", "4.5,3"))
   do.call(session$setInputs, modifyList(base, list(input_df = upload(steps))))

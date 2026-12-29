@@ -1067,7 +1067,7 @@ server <- function(input, output, session) {
     ti <- test_input()
     is_percent <- percent()
     steps <- seq_len(dispersion_steps())
-    msg_none <- "No inconsistent cases to disperse from. All tested values are consistent."
+    msg_none <- "No inconsistent cases to disperse from."
     inconsistent <- which(!tested_df()$consistency)
     validate(need(length(inconsistent) > 0L, msg_none))
 
