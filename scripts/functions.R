@@ -1,5 +1,9 @@
 # General helpers ---------------------------------------------------------
 
+# Shown in the title and recorded in downloads. Raise it with every change that
+# can alter a verdict.
+app_version <- "0.4.0"
+
 # Consistency testing -----------------------------------------------------
 
 select_rounding_method <- function(rounding) {
@@ -55,11 +59,20 @@ result_labels <- function(percent) {
 }
 
 # The app only tests whole-number data, so `data_type` is "integer" throughout
-# and not worth a column.
-rename_after_testing <- function(df, percent) {
+# and not worth a column on screen. Downloads record it with the settings.
+# `case` is the row number in the upload. Names are made unique because the
+# user's other columns can clash with a label, such as "N" with `n`.
+rename_after_testing <- function(df, percent, case = NULL) {
   df$data_type <- NULL
-  names(df) <- str_to_title(names(df))
-  rename(df, any_of(result_labels(percent)))
+  if (!is.null(case)) {
+    df <- as_tibble(c(list(case = case), as.list(df)), .name_repair = "minimal")
+  }
+  labels <- result_labels(percent)
+  names_new <- str_to_title(names(df))
+  is_labelled <- names_new %in% labels
+  names_new[is_labelled] <- names(labels)[match(names_new[is_labelled], labels)]
+  names(df) <- make.unique(names_new)
+  df
 }
 
 rename_after_testing_seq <- function(df, percent) {
@@ -95,8 +108,13 @@ rename_after_audit <- function(df, percent) {
 # For GRIM on percentages, "Mean" becomes "Percentage", as in the tables above.
 rename_after_audit_seq <- function(df, percent = FALSE) {
   df$data_type <- NULL
-  vars <- c(x = if (isTRUE(percent)) "Percentage" else "Mean", sd = "SD", n = "N")
+  vars <- c(
+    x = if (isTRUE(percent)) "Percentage" else "Mean",
+    sd = "SD",
+    n = "N"
+  )
   labels <- c(
+    case = "Case",
     vars,
     items_averaged = "Items averaged",
     consistency = "Consistency",
@@ -104,8 +122,16 @@ rename_after_audit_seq <- function(df, percent = FALSE) {
   )
   for (v in names(vars)) {
     least <- paste("Least step difference in", vars[[v]])
-    labels[paste0(c("hits_", "diff_", "diff_", "diff_"), v, c("", "", "_up", "_down"))] <-
-      c(paste("Hits for", vars[[v]]), least, paste(least, c("(upward)", "(downward)")))
+    labels[paste0(
+      c("hits_", "diff_", "diff_", "diff_"),
+      v,
+      c("", "", "_up", "_down")
+    )] <-
+      c(
+        paste("Hits for", vars[[v]]),
+        least,
+        paste(least, c("(upward)", "(downward)"))
+      )
   }
   rename(df, any_of(set_names(names(labels), labels)))
 }
@@ -164,6 +190,19 @@ rename_duplicate_summary <- function(df, function_ending) {
 
 # UI helpers --------------------------------------------------------------
 
+# The app can't tell what kind of data a mean summarizes, so the user must know.
+text_whole_numbers <- paste(
+  "The consistency tests assume that the raw data are whole numbers, such as",
+  "counts, ratings, or age in years. Leave out means of continuous",
+  "measurements, such as weight or reaction time: these would be flagged as",
+  "inconsistent even if they are correct."
+)
+
+# A plain <select> because, unlike selectize, it lets the user go back to "".
+select_column <- function(id, label) {
+  selectInput(id, label, c("Upload data first" = ""), selectize = FALSE)
+}
+
 # Help sits on an icon in the header rather than on the whole card, where it
 # popped up over the table whenever the pointer was on it. A button, so that it
 # can be reached by keyboard and by tapping.
@@ -195,19 +234,37 @@ label_consistency <- function(df, untestable = FALSE) {
   df
 }
 
-# Once `n` reaches 10 ^ digits, every mean is attainable: GRIM passes the row
-# without having tested anything. Its expected inconsistency rate is then 0.
-grim_untestable <- function(df) {
-  if (!"exp_incon" %in% names(df)) {
-    return(FALSE)
+# Rows that pass because the sample is too large for the test to fail them.
+# GRIM: once `n` reaches 10 ^ digits, every mean is attainable, and the expected
+# inconsistency rate is 0. GRIMMER: the SD's rounding range must also span two
+# consecutive sums of squares, so that one of them has the right parity whatever
+# the SD. Then, only an SD too small for its mean still fails, and such a row
+# keeps its verdict. The range is that of the rounding method with the narrowest
+# one. Below n = 5, scrutiny runs a further check, so those rows are never
+# exempt. DEBIT has no such limit.
+is_untestable <- function(df) {
+  if ("exp_incon" %in% names(df)) {
+    return(df$exp_incon %in% 0)
   }
-  df$exp_incon %in% 0
+  if (!all(c("items_averaged", "digits_sd") %in% names(df))) {
+    return(rep(FALSE, nrow(df)))
+  }
+  unit <- 10^-df$digits_sd
+  width <- (df$n - 1) * df$items_averaged^2 * unit * (2 * df$sd - unit)
+  df$consistency %in%
+    TRUE &
+    df$n >= 5 &
+    df$n * df$items_averaged >= 10^df$digits_x &
+    width > 2
 }
 
-# Downloads keep the verdict logical, where an untestable row is NA: TRUE would
-# read as a pass.
+# The verdict on an untestable row is NA: TRUE would read as a pass.
 mark_untestable <- function(df) {
-  df$consistency[grim_untestable(df)] <- NA
+  untestable <- is_untestable(df)
+  df$consistency[untestable] <- NA
+  if ("reason" %in% names(df)) {
+    df$reason[untestable] <- "Sample too large"
+  }
   df
 }
 
@@ -235,7 +292,9 @@ quote_values <- function(values) {
 
 # A download that hits a validate() message would otherwise just fail in the
 # browser, without saying why. `df` is forced here so that its error is caught.
-write_download <- function(df, file) {
+# `settings` and the versions are recorded as columns: without them, a verdict
+# can't be reproduced from the file.
+write_download <- function(df, file, settings = list()) {
   df <- tryCatch(df, error = function(e) {
     msg <- conditionMessage(e)
     showNotification(
@@ -244,17 +303,32 @@ write_download <- function(df, file) {
     )
     stop(e)
   })
-  write_csv(clean_names(df), file)
+  df |>
+    clean_names() |>
+    mutate(
+      !!!settings,
+      app_version = .env$app_version,
+      scrutiny_version = as.character(utils::packageVersion("scrutiny"))
+    ) |>
+    write_csv(file)
 }
 
 # Tables that grow with the upload are paged on the server, so the browser only
 # holds one page: 10,000 rows took 1.7 s to show as a plain table, 0.2 s paged.
-# Short ones look as before, without search box and pager. Rows keep their
-# order, which case numbers refer to.
-long_table <- function(df) {
+# Short ones look as before, without search box and pager. Numbers kept as text
+# for their trailing zeros would sort as text, 10.92 before 4.10. As a factor,
+# they sort by its levels.
+long_table <- function(df, rownames = FALSE) {
+  is_number_text <- function(col) {
+    is.character(col) &&
+      !anyNA(suppressWarnings(as.numeric(col[!is.na(col)])))
+  }
+  sort_by_value <- function(col) {
+    factor(col, levels = unique(col[order(as.numeric(col))]))
+  }
   DT::datatable(
-    df,
-    rownames = FALSE,
+    mutate(df, across(where(is_number_text), sort_by_value)),
+    rownames = rownames,
     options = list(
       pageLength = 25L,
       order = list(),
@@ -288,16 +362,28 @@ is_whole_number <- function(x, tolerance = .Machine$double.eps^0.5) {
   abs(x - round(x)) < tolerance
 }
 
+# Does a file use decimal commas? A comma followed by exactly three digits could
+# also group thousands ("1,200"), so it only counts after a zero or nothing.
+# Any decimal point says no, unless it could group thousands itself.
+has_decimal_commas <- function(df) {
+  values <- unlist(df, use.names = FALSE)
+  comma <- str_detect(values, "^[-+]?(\\d*,(\\d{1,2}|\\d{4,})|0?,\\d{3})$")
+  point <- str_detect(values, "^[-+]?\\d*\\.\\d+$") &
+    !str_detect(values, "^\\d{1,3}(\\.\\d{3})+$")
+  any(comma, na.rm = TRUE) && !any(point, na.rm = TRUE)
+}
+
 # Double columns holding only whole numbers display better as integers. Only
 # doubles: a character column such as IDs "001" must keep its zeros, and `x` /
 # `sd` are kept as uploaded because their decimal places carry the precision
 # that GRIM and friends test against. Values beyond the integer range would
-# silently become NA, so such columns are left alone too.
+# silently become NA, so such columns are left alone too. So are values that are
+# only close to whole: as integers, 28.999999999999996 became 28 and 1e-9 zero.
 format_after_upload <- function(df) {
   is_integer_like_col <- function(col) {
     is.double(col) &&
       all(
-        is_whole_number(col) & abs(col) <= .Machine$integer.max,
+        col == round(col) & abs(col) <= .Machine$integer.max,
         na.rm = TRUE
       )
   }

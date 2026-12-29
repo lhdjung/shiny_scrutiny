@@ -31,7 +31,7 @@ source("scripts/functions.R")
 # Define UI ---------------------------------------------------------------
 
 ui <- page_navbar(
-  title = "Error detection (beta 0.3.0)",
+  title = paste0("Error detection (beta ", app_version, ")"),
   id = "nav",
   header = tags$style(".card-header { text-align: center; }"),
 
@@ -53,16 +53,16 @@ ui <- page_navbar(
         label = "Use example data",
         value = FALSE
       ),
-      # Identifying `x` and `n` columns:
-      textInput("x", "Mean / percentage column:", "x"),
-      textInput("sd", "Standard deviation column:", "sd"),
-      textInput("n", "Sample size column:", "n"),
-      textInput("items_col", "Items column:", "") |>
+      # Identifying `x` and `n` columns. The choices are filled in on upload.
+      select_column("x", "Mean / percentage column:"),
+      select_column("sd", "Standard deviation column:"),
+      select_column("n", "Sample size column:"),
+      select_column("items_col", "Items column:") |>
         tooltip(
           "If the data has a column with the number of items averaged into \
-          each mean, enter its name here. It is used per row when testing \
+          each mean, choose it here. It is used per row when testing \
           means with GRIM or GRIMMER, instead of \"Items averaged per \
-          score\". Leave blank to ignore."
+          score\"."
         )
     ),
 
@@ -234,8 +234,8 @@ ui <- page_navbar(
       card(
         card_header_help(
           "Data preview",
-          "Your data. Rename columns in the sidebar on the left \
-          if they don't already have the names shown there."
+          "Your data, with the columns chosen on the left renamed to x, sd, \
+          and n. The row numbers are the case numbers in the test results."
         ),
         DT::DTOutput("uploaded_data")
       )
@@ -246,6 +246,7 @@ ui <- page_navbar(
 
   nav_panel(
     "Consistency testing",
+    p(text_whole_numbers),
     uiOutput("dropped_rows_note"),
     uiOutput("precision_note"),
 
@@ -255,7 +256,10 @@ ui <- page_navbar(
       card(
         card_header_help(
           "Results by case",
-          "Your data, tested for consistency."
+          "Your data, tested for consistency. Case numbers are the row \
+          numbers of the data preview. \"Not testable\" means that the sample \
+          is too large for its decimal places: the test would pass \
+          practically any value."
         ),
         DT::DTOutput("output_df"),
         max_height = "500px",
@@ -264,7 +268,8 @@ ui <- page_navbar(
       card(
         card_header_help(
           "Visualization",
-          "Teal: consistent, rust: inconsistent. For GRIM and GRIMMER, the \
+          "Blue: consistent or not testable, red: inconsistent. For GRIM \
+          and GRIMMER, the \
           grey background flags all combinations of mean and sample size \
           that fail GRIM, whether present in the data or not. A GRIMMER \
           inconsistency can also lie outside of it."
@@ -301,7 +306,7 @@ ui <- page_navbar(
       card(
         card_header_help(
           "Visualization of dispersed sequences",
-          "Teal: consistent, rust: inconsistent. The cross pattern emerges \
+          "Blue: consistent, red: inconsistent. The cross pattern emerges \
           because values are varied up and down along both axes.
           For GRIM and GRIMMER, the grey background flags all combinations \
           of mean and sample size that fail GRIM, whether present in the \
@@ -407,7 +412,11 @@ ui <- page_navbar(
   nav_spacer(),
   nav_item(a(
     href = "https://error.reviews/",
-    img(src = "uni_bern_funding.drawio.svg", height = "40px")
+    img(
+      src = "uni_bern_funding.drawio.svg",
+      height = "40px",
+      alt = "ERROR: a bug bounty program for science, funded by the University of Bern"
+    )
   )),
   fillable = FALSE,
   theme = bs_theme(version = 5)
@@ -437,14 +446,15 @@ server <- function(input, output, session) {
         They will be shown renamed below. Duplicate analysis
         doesn't require any specific columns."
       ),
+      p(text_whole_numbers),
       p(
         "Select \u24d8 next to a panel's title for information about it."
       )
     )
   })
 
-  # Capture the user-uploaded dataframe and, if necessary, rename some columns:
-  user_data <- reactive({
+  # The upload or the example data, before any column is renamed or typed:
+  raw_data <- reactive({
     # Optionally, use the example `pigs5` data instead of user-uploaded data:
     if (input$use_example_data_pigs5) {
       # scrutiny 1.0.0 stores `pigs5` as numbers; its values were reported to
@@ -453,51 +463,65 @@ server <- function(input, output, session) {
         pigs5,
         across(c(x, sd), \(col) formatC(col, format = "f", digits = 2))
       )
-      is_european <- FALSE
-    } else {
-      validate(need(input$input_df, "Upload data first."))
-      # Take the delimiter from the header: the most frequent of the three,
-      # "," if none occurs. readr's own guess fails on a one-column file or an
-      # empty column, and a bare ";" test misread a TSV whose header had one.
-      # A semicolon file is taken to be European (comma decimal mark).
-      first_line <- readLines(
-        input$input_df$datapath,
-        n = 1L,
-        encoding = "UTF-8",
-        warn = FALSE
-      )
-      validate(need(length(first_line) == 1L, "ERROR: The file is empty."))
-      count_char <- function(char) {
-        nchar(first_line) - nchar(gsub(char, "", first_line, fixed = TRUE))
-      }
-      delims <- c(",", ";", "\t")
-      delim <- delims[which.max(vapply(delims, count_char, integer(1L)))]
-      is_european <- delim == ";"
-      loc <- if (is_european) {
-        # Not ".": in a semicolon file with dot decimals, a column outside `x`
-        # and `sd` (which stay text) would read 4.10 as 410. Such values stay
-        # text instead; `n` gets its thousands separators removed below.
-        locale(decimal_mark = ",", grouping_mark = "'")
-      } else {
-        default_locale()
-      }
-      # Read everything as text: a number parsed as a double loses its
-      # trailing zeros, and with them the precision the tests need. The
-      # non-key columns are converted below, once the key columns are known.
-      out <- read_delim(
-        input$input_df$datapath,
-        delim = delim,
-        col_types = cols(.default = col_character()),
-        locale = loc,
-        # Placeholders that papers print for a missing value. Read as missing,
-        # the row is dropped and counted; as text, it blocked the whole test.
-        na = c("", "NA", "N/A", "n/a", "NR", "-", "\u2013", "\u2014"),
-        trim_ws = TRUE,
-        show_col_types = FALSE
-      )
-      # Otherwise, the duplicate summaries fail on an empty table.
-      validate(need(nrow(out) > 0L, "ERROR: The file has no data rows."))
+      return(list(df = out, is_european = FALSE))
     }
+    validate(need(input$input_df, "Upload data first."))
+    lines <- readLines(input$input_df$datapath, warn = FALSE)
+    validate(need(length(lines) > 0L, "ERROR: The file is empty."))
+    # Excel on Windows may save a CSV in its own encoding, where an umlaut is
+    # not valid UTF-8 and made every later step fail.
+    encoding <- if (all(validUTF8(lines))) "UTF-8" else "windows-1252"
+    # Take the delimiter from the header: the most frequent of the three,
+    # "," if none occurs. readr's own guess fails on a one-column file or an
+    # empty column, and a bare ";" test misread a TSV whose header had one.
+    # Delimiters inside a quoted column name don't count.
+    header <- iconv(lines[1L], encoding, "UTF-8", sub = "?") |>
+      str_remove_all("\"[^\"]*\"")
+    delims <- c(",", ";", "\t")
+    delim <- delims[which.max(str_count(header, fixed(delims)))]
+    # Read everything as text: a number parsed as a double loses its
+    # trailing zeros, and with them the precision the tests need. The
+    # non-key columns are converted below, once the key columns are known.
+    out <- read_delim(
+      input$input_df$datapath,
+      delim = delim,
+      col_types = cols(.default = col_character()),
+      locale = locale(encoding = encoding),
+      # Placeholders that papers print for a missing value. Read as missing,
+      # the row is dropped and counted; as text, it blocked the whole test.
+      na = c("", "NA", "N/A", "n/a", "NR", "-", "\u2013", "\u2014"),
+      trim_ws = TRUE,
+      show_col_types = FALSE
+    )
+    # Otherwise, the duplicate summaries fail on an empty table.
+    validate(need(nrow(out) > 0L, "ERROR: The file has no data rows."))
+    # A semicolon file is taken to be European (comma decimal mark). Others are
+    # if their values say so, or 4,10 would be read as 410.
+    list(df = out, is_european = delim == ";" || has_decimal_commas(out))
+  })
+
+  # Offer the columns of the data in the sidebar, preselecting "x" etc.
+  observe({
+    # An unreadable file is reported where the data are shown.
+    cols <- tryCatch(names(raw_data()$df), error = \(e) NULL)
+    if (is.null(cols)) {
+      return()
+    }
+    for (key in c("x", "sd", "n", "items_col")) {
+      preferred <- c(if (key != "items_col") key, isolate(input[[key]]))
+      updateSelectInput(
+        session,
+        key,
+        choices = c("(none)" = "", cols),
+        selected = c(intersect(preferred, cols), "")[1L]
+      )
+    }
+  })
+
+  # Rename the chosen columns and give each column its type:
+  user_data <- reactive({
+    out <- raw_data()$df
+    is_european <- raw_data()$is_european
 
     # Rename the key columns if their names are not "x" and "n" etc.:
     for (key in c("x", "sd", "n")) {
@@ -505,10 +529,8 @@ server <- function(input, output, session) {
       if (!nzchar(name_given) || name_given == key) {
         next
       }
-      validate(need(
-        name_given %in% names(out),
-        paste0("ERROR: Column \"", name_given, "\" not found in the data.")
-      ))
+      # Left over from the last upload, until the browser has the new choices.
+      req(name_given %in% names(out), cancelOutput = TRUE)
       validate(need(
         !key %in% names(out),
         paste0(
@@ -526,6 +548,14 @@ server <- function(input, output, session) {
 
     # `x` and `sd` stay as uploaded; everything else gets its natural type.
     if (!input$use_example_data_pigs5) {
+      loc <- if (is_european) {
+        # Not ".": in a semicolon file with dot decimals, a column outside `x`
+        # and `sd` (which stay text) would read 4.10 as 410. Such values stay
+        # text instead; `n` gets its thousands separators removed below.
+        locale(decimal_mark = ",", grouping_mark = "'")
+      } else {
+        default_locale()
+      }
       # A sample size is whole, so "1.200" in a European file can only be 1200.
       # Only full groups of three: "40.0" is not one.
       if (is_european && "n" %in% names(out)) {
@@ -602,7 +632,7 @@ server <- function(input, output, session) {
   output$items_conflict_warning <- renderUI({
     if (items_col_active() && isTruthy(input$items) && input$items > 1) {
       tags$p(
-        style = "color: orange; font-size: 0.85em;",
+        class = "text-warning-emphasis small",
         "\u26a0 \u201cItems averaged per score\u201d is ignored because an items column is active."
       )
     }
@@ -611,19 +641,20 @@ server <- function(input, output, session) {
   # scrutiny's own name for the items column, but only the sidebar decides.
   output$items_column_hint <- renderUI({
     if (
-      "items_averaged" %in% names(user_data()) &&
+      "items_averaged" %in%
+        names(user_data()) &&
         !identical(input$items_col, "items_averaged")
     ) {
       tags$p(
-        style = "color: orange; font-size: 0.85em;",
+        class = "text-warning-emphasis small",
         "\u26a0 The data\u2019s \u201citems_averaged\u201d column is not used. \
-        To use it, enter it as the items column."
+        To use it, choose it as the items column."
       )
     }
   })
 
   # Display uploaded data:
-  output$uploaded_data <- DT::renderDT(long_table(user_data()))
+  output$uploaded_data <- DT::renderDT(long_table(user_data(), rownames = TRUE))
 
   # Server: consistency testing -------------------------------------------
 
@@ -632,7 +663,6 @@ server <- function(input, output, session) {
   })
 
   # Filter user data to rows with complete required columns for the selected
-
   # test. GRIM needs x and n; GRIMMER and DEBIT also need sd.
   testable_data <- reactive({
     required_cols <- if (input$name_test == "GRIM") {
@@ -646,7 +676,7 @@ server <- function(input, output, session) {
       paste0(
         "ERROR: This test needs a \"",
         paste(setdiff(required_cols, names(df)), collapse = "\" and a \""),
-        "\" column. Name it in the sidebar."
+        "\" column. Choose it on the \"Data upload\" page."
       )
     ))
 
@@ -665,6 +695,14 @@ server <- function(input, output, session) {
             "ERROR: Items column \"",
             items_col_name,
             "\" not found in the data."
+          )
+        ))
+        validate(need(
+          !items_col_name %in% c("x", "sd", "n"),
+          paste0(
+            "ERROR: The \"",
+            items_col_name,
+            "\" column can't be the items column as well."
           )
         ))
         items <- df[[items_col_name]]
@@ -705,13 +743,14 @@ server <- function(input, output, session) {
       ))
     )
     if (!is.null(items)) {
-      df$items_averaged <- as.integer(items)
+      df$items_averaged <- as.integer(round(items))
     }
     # A missing item count would otherwise come back as "Undecidable".
-    df <- df[complete.cases(df[, intersect(
+    case <- which(complete.cases(df[, intersect(
       c(required_cols, "items_averaged"),
       names(df)
-    )]), ]
+    )]))
+    df <- df[case, ]
     validate(need(
       nrow(df) > 0,
       "ERROR: No rows have all of the required columns."
@@ -726,6 +765,10 @@ server <- function(input, output, session) {
         quote_values(bad_n)
       )
     ))
+    # Accepted as whole despite a floating-point artefact, so make it whole.
+    if (is.double(df$n)) {
+      df$n <- round(df$n)
+    }
     for (key in setdiff(required_cols, "n")) {
       bad <- df[[key]][is.na(suppressWarnings(as.numeric(df[[key]])))]
       validate(need(
@@ -753,6 +796,8 @@ server <- function(input, output, session) {
         )
       ))
     }
+    # Row numbers in the upload, to find a case again after rows were excluded.
+    attr(df, "case") <- case
     df
   })
 
@@ -761,6 +806,8 @@ server <- function(input, output, session) {
   # `digits_sd`. Taken from the same rows so that the two line up.
   test_input <- reactive({
     df <- testable_data()
+    case <- attr(df, "case")
+    attr(df, "case") <- NULL
     # A blank field means no floor. Otherwise, 2.9 was truncated to 2 and 40
     # tested every value at 40 decimal places. `numericInput` bounds don't
     # stop typed values.
@@ -790,7 +837,8 @@ server <- function(input, output, session) {
         NULL
       } else {
         digits_declared(df$sd, input$digits_sd)
-      }
+      },
+      case = case
     )
   })
 
@@ -804,7 +852,7 @@ server <- function(input, output, session) {
       return(NULL)
     }
     tags$p(
-      style = "color: orange;",
+      class = "text-warning-emphasis",
       sprintf(
         "\u26a0 %d of %d row(s) were excluded from testing because a required
         value was missing. Reported counts and rates below cover the remaining
@@ -828,7 +876,7 @@ server <- function(input, output, session) {
       }
       name_col <- if (nzchar(input[[key]])) input[[key]] else key
       tags$p(
-        style = "color: orange;",
+        class = "text-warning-emphasis",
         sprintf(
           "\u26a0 Values in the \"%s\" column show between %d and %d decimal
           places, and each is tested at its own precision. Check the source:
@@ -910,9 +958,10 @@ server <- function(input, output, session) {
   results_display <- reactive({
     df <- tested_df()
     df |>
+      mark_untestable() |>
       format_tested_values() |>
-      rename_after_testing(percent()) |>
-      label_consistency(untestable = grim_untestable(df))
+      rename_after_testing(percent(), case = test_input()$case) |>
+      label_consistency(untestable = is_untestable(df))
   })
 
   output$output_df <- DT::renderDT(long_table(results_display()))
@@ -920,7 +969,14 @@ server <- function(input, output, session) {
   # The excluded rows travel with the summary, so that a downloaded rate
   # doesn't lose its denominator.
   df_audit <- reactive({
-    mutate(audit(tested_df()), excluded_rows = n_dropped())
+    df <- tested_df()
+    out <- mutate(audit(df), excluded_rows = n_dropped())
+    # GRIM's summary has this count already.
+    if (input$name_test == "GRIMMER") {
+      n_testable <- sum(!is_untestable(df))
+      out <- mutate(out, testable_cases = n_testable, .after = all_cases)
+    }
+    out
   })
 
   output$output_df_audit <- renderTable({
@@ -985,8 +1041,8 @@ server <- function(input, output, session) {
       ))
       # `case` counts rows of what the mapper saw. It is left alone in
       # `out`, since `audit()` refuses edited output; `case` points it
-      # back at the rows of the results table above.
-      list(out = out, case = rows[out$case])
+      # back at the rows of the upload.
+      list(out = out, case = ti$case[rows[out$case]])
     })
     parts <- Filter(\(part) nrow(part$out) > 0L, parts)
     validate(need(length(parts) > 0L, msg_none))
@@ -1005,15 +1061,18 @@ server <- function(input, output, session) {
   df_audit_seq <- reactive({
     parts <- tested_seq_parts()
     cases <- unlist(lapply(parts$case, unique))
-    bind_rows(lapply(parts$out, audit))[order(cases), ]
+    bind_rows(lapply(parts$out, audit)) |>
+      mutate(case = cases, .before = 1L) |>
+      arrange(case)
   })
 
   results_seq_display <- reactive({
     df <- tested_df_seq()
     df |>
+      mark_untestable() |>
       format_tested_values() |>
       rename_after_testing_seq(percent()) |>
-      label_consistency(untestable = grim_untestable(df))
+      label_consistency(untestable = is_untestable(df))
   })
 
   output$output_df_seq <- DT::renderDT(long_table(results_seq_display()))
@@ -1106,6 +1165,11 @@ server <- function(input, output, session) {
 
   # Server: download handlers: consistency testing --------------------------
 
+  # Every other setting shows in the results themselves.
+  test_settings <- reactive({
+    list(rounding = rounding_method(), data_type = "integer")
+  })
+
   # The name of a downloaded file will be "<input file name (without
   # extension)>_<selected consistency test>.csv". For example, after
   # GRIM-testing "pigs1.csv", the downloaded file will be called
@@ -1123,8 +1187,9 @@ server <- function(input, output, session) {
         tested_df() |>
           mark_untestable() |>
           format_tested_values() |>
-          rename_after_testing(percent()),
-        file
+          rename_after_testing(percent(), case = test_input()$case),
+        file,
+        test_settings()
       )
     }
   )
@@ -1141,7 +1206,8 @@ server <- function(input, output, session) {
       write_download(
         df_audit() |>
           rename_after_audit(percent()),
-        file
+        file,
+        test_settings()
       )
     }
   )
@@ -1161,7 +1227,8 @@ server <- function(input, output, session) {
           mark_untestable() |>
           format_tested_values() |>
           rename_after_testing_seq(percent()),
-        file
+        file,
+        test_settings()
       )
     }
   )
@@ -1178,7 +1245,8 @@ server <- function(input, output, session) {
       write_download(
         df_audit_seq() |>
           rename_after_audit_seq(percent()),
-        file
+        file,
+        test_settings()
       )
     }
   )

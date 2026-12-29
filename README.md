@@ -9,18 +9,23 @@ This repo contains the source code of the [**error detection webapp**](https://e
 Run the app locally using this R code:
 
 ```
-# install.packages("shiny")
+install.packages(c(
+  "shiny", "bslib", "DT", "dplyr", "ggplot2", "janitor", "readr", "rlang",
+  "scrutiny", "stringr"
+))
 shiny::runGitHub("shiny_scrutiny", "lhdjung")
 ```
 
-It needs [scrutiny](https://lhdjung.github.io/scrutiny/) 1.0.0 or later:
-
-```
-install.packages("scrutiny")
-```
+It needs [scrutiny](https://lhdjung.github.io/scrutiny/) 1.0.0 or later.
 
 The app provides an intuitive web interface that brings the powers of scrutiny to the broader scientific public:
 
--   Consistency testing with GRIM, GRIMMER, etc.
+-   Consistency testing with GRIM, GRIMMER, and DEBIT. These tests assume that the raw data are whole numbers. Means of continuous measurements, such as weight or reaction time, would be flagged as inconsistent even if they are correct.
 
 -   Duplicate detection
+
+Run the tests with `Rscript tests.R`.
+
+## License
+
+Copyright (C) 2023 Lukas Jung. Licensed under the [GNU General Public License, version 3](LICENSE).

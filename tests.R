@@ -84,6 +84,60 @@ check(
 )
 check("`n` still becomes integer", is.integer(wide$n))
 
+# A sample size with a floating-point artefact was cut to 28, tiny p-values to 0.
+near <- format_after_upload(tibble(n = 28.999999999999996, p = 1e-9))
+check(
+  "values close to whole are not truncated",
+  near$n > 28.9 && identical(near$p, 1e-9)
+)
+
+# Decimal commas outside semicolon files.
+check("4,10 is a decimal comma", has_decimal_commas(tibble(a = c("4,10", "7"))))
+check("0,123 is one, too", has_decimal_commas(tibble(a = "0,123")))
+check("1,200 may be thousands", !has_decimal_commas(tibble(a = "1,200")))
+check(
+  "a decimal point overrules commas",
+  !has_decimal_commas(tibble(a = c("4.10", "3,4")))
+)
+check(
+  "1.200 doesn't: it may be thousands",
+  has_decimal_commas(tibble(a = c("4,10", "1.200")))
+)
+
+# GRIMMER can't fail an ordinary SD at n = 5000, but still an impossible one.
+large <- grimmer_map(
+  tibble(
+    x = c(4.21, 4.21, 4.50, 4.21),
+    sd = c(1.23, 1.23, 0.1, 0.5),
+    n = c(90, 5000, 5000, 150)
+  ),
+  digits_x = 2,
+  digits_sd = 2,
+  items_averaged = 1,
+  data_type = "integer"
+)
+check(
+  "GRIMMER rows are untestable only if they can't fail",
+  identical(is_untestable(large), c(FALSE, TRUE, FALSE, FALSE))
+)
+check("an impossible SD stays inconsistent", isFALSE(large$consistency[3]))
+check(
+  "an untestable row has no verdict, and says why",
+  is.na(mark_untestable(large)$consistency[2]) &&
+    mark_untestable(large)$reason[2] == "Sample too large"
+)
+
+# Numbers kept as text must sort by value.
+sorted <- long_table(tibble(
+  x = c("10.92", "4.10", NA, "9.05"),
+  id = letters[1:4]
+))
+check(
+  "text numbers sort by value in tables",
+  identical(levels(sorted$x$data$x), c("4.10", "9.05", "10.92")) &&
+    is.character(sorted$x$data$id)
+)
+
 # Audit renaming is by name, so an extra upstream column keeps its own name
 # instead of taking another column's label -- and nothing ends up unlabelled.
 d <- tibble(
@@ -259,7 +313,10 @@ testServer(shinyAppFile("app.R"), {
     "a leftover `items` column is just another column",
     identical(tested_df()$items, c(7L, 7L))
   )
-  check("4.10 at n = 25 with 3 items is inconsistent", !tested_df()$consistency[2])
+  check(
+    "4.10 at n = 25 with 3 items is inconsistent",
+    !tested_df()$consistency[2]
+  )
 
   # Turning the column off must revert immediately, with no stale flag.
   session$setInputs(items_col = "", items = 4)
@@ -736,6 +793,127 @@ testServer(shinyAppFile("app.R"), {
     !inherits(tryCatch(output$uploaded_data, error = identity), "error") &&
       !inherits(tryCatch(output$output_df, error = identity), "error") &&
       !inherits(tryCatch(output$output_df_seq, error = identity), "error")
+  )
+
+  # Other columns may share a label with a tested one. It was a raw error.
+  labels <- csv(c("x,n,N,mean,id,ID", "4.10,25,100,9,1,2", "5.30,40,100,8,1,2"))
+  do.call(session$setInputs, modifyList(base, list(input_df = upload(labels))))
+  check(
+    "columns named like a label are kept apart",
+    identical(results_display()$Mean, c("4.10", "5.30")) &&
+      identical(results_display()$N, c(25L, 40L)) &&
+      all(c("N.1", "Mean.1", "Id", "Id.1") %in% names(results_display()))
+  )
+  check("...in the download, too", {
+    nrow(read.csv(output$download_consistency_test)) == 2L
+  })
+
+  # Excel on Windows doesn't always write UTF-8.
+  latin1 <- tempfile(fileext = ".csv")
+  writeLines(
+    iconv(c("Gr\u00f6\u00dfe;x;n", "M\u00fcller;4,10;25"), "UTF-8", "latin1"),
+    latin1,
+    useBytes = TRUE
+  )
+  do.call(session$setInputs, modifyList(base, list(input_df = upload(latin1))))
+  check(
+    "a Latin-1 file is read",
+    identical(names(user_data())[1], "Gr\u00f6\u00dfe") &&
+      identical(user_data()[[1]], "M\u00fcller") &&
+      nrow(duplicate_count_df()) == 3L
+  )
+
+  # Decimal commas in a tab-separated file: 4,10 was read as 410.
+  tsv_euro <- csv(c("x\tn\tother", "4,10\t25\t4,10", "5,30\t40\t5,3"), ".tsv")
+  do.call(
+    session$setInputs,
+    modifyList(base, list(input_df = upload(tsv_euro)))
+  )
+  check(
+    "a TSV with decimal commas is read as such",
+    identical(user_data()$x, c("4.10", "5.30")) &&
+      identical(user_data()$other, c(4.1, 5.3))
+  )
+
+  quoted <- csv(c("x;n;\"note, a, b\"", "4,10;25;q"))
+  do.call(session$setInputs, modifyList(base, list(input_df = upload(quoted))))
+  check(
+    "commas in a quoted column name are not delimiters",
+    identical(names(user_data()), c("x", "n", "note, a, b"))
+  )
+
+  # A key column can't double as the items column. It was a raw error.
+  session$setInputs(items_col = "n")
+  check("n as the items column is a message", silent(testable_data()))
+
+  # 4.10 is consistent at n = 29, but not at the 28 it was cut to.
+  artefact <- csv(c("x,n", "4.10,28.999999999999996"))
+  do.call(
+    session$setInputs,
+    modifyList(base, list(input_df = upload(artefact)))
+  )
+  check(
+    "a float artefact in n is rounded, not truncated",
+    testable_data()$n == 29 && tested_df()$consistency
+  )
+
+  # Case numbers are rows of the upload, also after rows were excluded.
+  gaps <- csv(c("label,x,n", "a,,25", "b,5.30,40", "c,,10", "d,4.10,25"))
+  do.call(session$setInputs, modifyList(base, list(input_df = upload(gaps))))
+  check(
+    "results are numbered as in the upload",
+    identical(results_display()$Case, c(2L, 4L))
+  )
+  check(
+    "sequences and their summary use the same numbers",
+    identical(unique(tested_df_seq()$case), 4L) &&
+      identical(df_audit_seq()$case, 4L)
+  )
+
+  # Downloads record what is needed to reproduce them, and can be re-uploaded.
+  session$setInputs(rounding = "Down")
+  files <- c(
+    output$download_consistency_test,
+    output$download_consistency_test_summary,
+    output$download_consistency_test_seq,
+    output$download_consistency_test_audit_seq
+  )
+  check(
+    "every test download records its settings and versions",
+    all(vapply(files, FUN.VALUE = TRUE, \(file) {
+      df <- read.csv(file)
+      all(
+        df$rounding == "down",
+        df$data_type == "integer",
+        df$app_version == app_version,
+        df$scrutiny_version == as.character(packageVersion("scrutiny"))
+      )
+    }))
+  )
+  session$setInputs(
+    input_df = upload(output$download_consistency_test),
+    x = "mean",
+    rounding = "Up"
+  )
+  check(
+    "a download can be uploaded and tested again",
+    all(read.csv(output$download_consistency_test)$rounding == "up")
+  )
+
+  # GRIMMER at a large sample size is no pass either.
+  big_sd <- csv(c("x,sd,n", "4.21,1.23,5000", "4.10,1.20,25"))
+  do.call(
+    session$setInputs,
+    modifyList(base, list(input_df = upload(big_sd), name_test = "GRIMMER"))
+  )
+  check(
+    "an untestable GRIMMER row is labelled, counted, and downloaded as NA",
+    startsWith(results_display()$Consistency[1], "Not testable") &&
+      df_audit()$testable_cases == 1L &&
+      identical(
+        read.csv(output$download_consistency_test)$consistency,
+        c(NA, FALSE)
+      )
   )
 
   # The example data gets its two decimal places back.
