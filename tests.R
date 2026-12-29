@@ -872,6 +872,15 @@ testServer(shinyAppFile("app.R"), {
     testable_data()$n == 29 && tested_df()$consistency
   )
 
+  # In a semicolon file, 25.0 stays text. It was a raw error.
+  n_text <- csv(c("x;sd;n", "4.10;1.20;25.0", "5.30;0.80;40.0"))
+  do.call(session$setInputs, modifyList(base, list(input_df = upload(n_text))))
+  check(
+    "n as 25.0 in a semicolon file is tested",
+    identical(testable_data()$n, c(25, 40)) &&
+      identical(tested_df()$consistency, c(FALSE, TRUE))
+  )
+
   # One column for two roles kept the previous results on screen, unexplained.
   # `silent()` can't tell: a cancelled output passes it, too.
   twice <- csv(c("mean,stdev,n", "4.10,1.20,25", "5.30,0.80,40"))

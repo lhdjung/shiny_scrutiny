@@ -782,9 +782,10 @@ server <- function(input, output, session) {
         quote_values(bad_n)
       )
     ))
-    # Accepted as whole despite a floating-point artefact, so make it whole.
-    if (is.double(df$n)) {
-      df$n <- round(df$n)
+    # Accepted as whole, so make it whole: it may have a floating-point artefact,
+    # or be text, like 25.0 in a semicolon file.
+    if (!is.integer(df$n)) {
+      df$n <- round(n_num)
     }
     for (key in setdiff(required_cols, "n")) {
       bad <- df[[key]][is.na(suppressWarnings(as.numeric(df[[key]])))]
