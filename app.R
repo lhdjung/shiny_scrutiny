@@ -57,16 +57,20 @@ ui <- page_navbar(
         value = FALSE
       ),
       # Identifying `x` and `n` columns. The choices are filled in on upload.
-      select_column("x", "Mean / percentage column:"),
-      select_column("sd", "Standard deviation column:"),
-      select_column("n", "Sample size column:"),
-      select_column("items_col", "Items column:") |>
-        tooltip(
-          "If the data has a column with the number of items averaged into \
-          each mean, choose it here. It is used per row when testing \
-          means with GRIM or GRIMMER, instead of \"Items averaged per \
-          score\"."
-        )
+      # The example data needs none.
+      conditionalPanel(
+        "!input.use_example_data_pigs5",
+        select_column("x", "Mean / percentage column:"),
+        select_column("sd", "Standard deviation column:"),
+        select_column("n", "Sample size column:"),
+        select_column("items_col", "Items column:") |>
+          tooltip(
+            "If the data has a column with the number of items averaged into \
+            each mean, choose it here. It is used per row when testing \
+            means with GRIM or GRIMMER, instead of \"Items averaged per \
+            score\"."
+          )
+      )
     ),
 
     # Sidebar: consistency testing ----------------------------------------
@@ -430,8 +434,18 @@ ui <- page_navbar(
 # Define server logic -----------------------------------------------------
 
 server <- function(input, output, session) {
+  # The columns in use; "" is none. The example data has fixed ones, so that the
+  # choices for an upload outlast a look at the example.
+  chosen_cols <- reactive({
+    if (input$use_example_data_pigs5) {
+      list(x = "x", sd = "sd", n = "n", items_col = "")
+    } else {
+      list(x = input$x, sd = input$sd, n = input$n, items_col = input$items_col)
+    }
+  })
+
   # An items column supersedes the scalar "Items averaged per score" input.
-  items_col_active <- reactive(isTruthy(input$items_col))
+  items_col_active <- reactive(isTruthy(chosen_cols()$items_col))
 
   # Server: data upload ---------------------------------------------------
 
@@ -457,18 +471,8 @@ server <- function(input, output, session) {
     )
   })
 
-  # The upload or the example data, before any column is renamed or typed:
-  raw_data <- reactive({
-    # Optionally, use the example `pigs5` data instead of user-uploaded data:
-    if (input$use_example_data_pigs5) {
-      # scrutiny 1.0.0 stores `pigs5` as numbers; its values were reported to
-      # two decimal places.
-      out <- mutate(
-        pigs5,
-        across(c(x, sd), \(col) formatC(col, format = "f", digits = 2))
-      )
-      return(list(df = out, is_european = FALSE))
-    }
+  # The upload, before any column is renamed or typed:
+  uploaded <- reactive({
     validate(need(input$input_df, "Upload data first."))
     lines <- readLines(input$input_df$datapath, warn = FALSE)
     validate(need(length(lines) > 0L, "ERROR: The file is empty."))
@@ -504,10 +508,25 @@ server <- function(input, output, session) {
     list(df = out, is_european = delim == ";" || has_decimal_commas(out))
   })
 
-  # Offer the columns of the data in the sidebar, preselecting "x" etc.
+  # The upload or, optionally, the example `pigs5` data:
+  raw_data <- reactive({
+    if (!input$use_example_data_pigs5) {
+      return(uploaded())
+    }
+    # scrutiny 1.0.0 stores `pigs5` as numbers; its values were reported to two
+    # decimal places.
+    out <- mutate(
+      pigs5,
+      across(c(x, sd), \(col) formatC(col, format = "f", digits = 2))
+    )
+    list(df = out, is_european = FALSE)
+  })
+
+  # Offer the columns of the upload in the sidebar, preselecting "x" etc. Only a
+  # new upload may do so: on `raw_data()`, the example data reset the choices.
   observe({
     # An unreadable file is reported where the data are shown.
-    cols <- tryCatch(names(raw_data()$df), error = \(e) NULL)
+    cols <- tryCatch(names(uploaded()$df), error = \(e) NULL)
     if (is.null(cols)) {
       return()
     }
@@ -529,7 +548,7 @@ server <- function(input, output, session) {
 
     # Without this, the second key would look like a leftover choice below, and
     # the results of the previous one would stay on screen.
-    chosen <- c(input$x, input$sd, input$n)
+    chosen <- unlist(chosen_cols()[c("x", "sd", "n")])
     chosen_twice <- unique(chosen[nzchar(chosen) & duplicated(chosen)])
     validate(need(
       length(chosen_twice) == 0L,
@@ -543,7 +562,7 @@ server <- function(input, output, session) {
 
     # Rename the key columns if their names are not "x" and "n" etc.:
     for (key in c("x", "sd", "n")) {
-      name_given <- input[[key]]
+      name_given <- chosen_cols()[[key]]
       if (!nzchar(name_given) || name_given == key) {
         next
       }
@@ -661,7 +680,7 @@ server <- function(input, output, session) {
     if (
       "items_averaged" %in%
         names(user_data()) &&
-        !identical(input$items_col, "items_averaged")
+        !identical(chosen_cols()$items_col, "items_averaged")
     ) {
       tags$p(
         class = "text-warning-emphasis small",
@@ -703,7 +722,7 @@ server <- function(input, output, session) {
     # see the data as uploaded. DEBIT takes no items.
     items <- NULL
     if (input$name_test != "DEBIT") {
-      items_col_name <- input$items_col
+      items_col_name <- chosen_cols()$items_col
       if (!uses_items() || !items_col_active()) {
         items <- effective_items()
       } else {
@@ -893,7 +912,6 @@ server <- function(input, output, session) {
       if (length(unique(digits)) < 2L) {
         return(NULL)
       }
-      name_col <- if (nzchar(input[[key]])) input[[key]] else key
       tags$p(
         class = "text-warning-emphasis",
         sprintf(
@@ -903,7 +921,7 @@ server <- function(input, output, session) {
           Excel), so set \"Restore decimal zeros (%s)\" in the sidebar to %d.
           If it really mixed precisions, leave the setting alone: padding
           values reported with fewer decimals creates false inconsistencies.",
-          name_col,
+          chosen_cols()[[key]],
           min(digits),
           max(digits),
           max(digits),

@@ -1002,4 +1002,66 @@ testServer(shinyAppFile("app.R"), {
   )
 })
 
+# --- Column dropdowns ------------------------------------------------------
+# testServer() drops what the server sends to the sidebar, so the checks above
+# would pass even if the dropdowns stayed empty. This session keeps it, and
+# answer() sends the new values back like a browser.
+
+browser_session <- MockShinySession$new()
+sent <- new.env()
+unlockBinding("sendInputMessage", browser_session)
+browser_session$sendInputMessage <- function(inputId, message) {
+  sent[[inputId]] <- message
+}
+
+testServer(shinyAppFile("app.R"), session = browser_session, {
+  choices <- function() {
+    c(x = input$x, sd = input$sd, n = input$n, items_col = input$items_col)
+  }
+  answer <- function() {
+    values <- lapply(as.list(sent), `[[`, "value")
+    rm(list = names(values), envir = sent)
+    do.call(session$setInputs, values)
+  }
+  none <- list(x = "", sd = "", n = "", items_col = "")
+  do.call(session$setInputs, modifyList(base, none))
+
+  custom <- csv(c("mean,stdev,n,k", "4.10,1.20,25,1", "5.30,0.80,40,1"))
+  session$setInputs(input_df = upload(custom))
+  offered <- sent$x$options
+  answer()
+  check(
+    "an upload fills the dropdowns and preselects `n`",
+    identical(choices(), c(x = "", sd = "", n = "n", items_col = "")) &&
+      all(str_detect(offered, c("\\(none\\)", "mean", "stdev", "n", "k")))
+  )
+
+  # A look at the example data reset them.
+  session$setInputs(x = "mean", sd = "stdev", items_col = "k")
+  chosen <- choices()
+  session$setInputs(use_example_data_pigs5 = TRUE)
+  answer()
+  check(
+    "the example data ignores the choices",
+    nrow(tested_df()) == nrow(pigs5) && !items_col_active()
+  )
+  session$setInputs(use_example_data_pigs5 = FALSE)
+  answer()
+  check(
+    "the choices outlast the example data",
+    identical(choices(), chosen) && identical(tested_df()$x, c(4.1, 5.3))
+  )
+
+  # The next file may lack the chosen columns, or have them again.
+  session$setInputs(use_example_data_pigs5 = TRUE)
+  session$setInputs(input_df = upload(csv(c("x,sd,n,k", "4.50,1.20,25,1"))))
+  answer()
+  check(
+    "a new upload replaces the example data and preselects its own columns",
+    isFALSE(input$use_example_data_pigs5) &&
+      identical(choices(), c(x = "x", sd = "sd", n = "n", items_col = "k")) &&
+      identical(tested_df()$x, 4.5)
+  )
+})
+
 cat("\nAll checks passed.\n")
