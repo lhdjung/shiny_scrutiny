@@ -526,6 +526,20 @@ server <- function(input, output, session) {
     out <- raw_data()$df
     is_european <- raw_data()$is_european
 
+    # Without this, the second key would look like a leftover choice below, and
+    # the results of the previous one would stay on screen.
+    chosen <- c(input$x, input$sd, input$n)
+    chosen_twice <- unique(chosen[nzchar(chosen) & duplicated(chosen)])
+    validate(need(
+      length(chosen_twice) == 0L,
+      paste0(
+        "ERROR: Column ",
+        quote_values(chosen_twice),
+        " is chosen more than once. Mean, standard deviation, and sample size ",
+        "need a column each."
+      )
+    ))
+
     # Rename the key columns if their names are not "x" and "n" etc.:
     for (key in c("x", "sd", "n")) {
       name_given <- input[[key]]

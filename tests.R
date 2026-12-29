@@ -868,6 +868,22 @@ testServer(shinyAppFile("app.R"), {
     testable_data()$n == 29 && tested_df()$consistency
   )
 
+  # One column for two roles kept the previous results on screen, unexplained.
+  # `silent()` can't tell: a cancelled output passes it, too.
+  twice <- csv(c("mean,stdev,n", "4.10,1.20,25", "5.30,0.80,40"))
+  do.call(
+    session$setInputs,
+    modifyList(base, list(input_df = upload(twice), x = "mean", sd = "stdev"))
+  )
+  check("two roles, two columns", identical(tested_df()$x, c(4.1, 5.3)))
+  session$setInputs(x = "stdev")
+  check(
+    "one column for two roles is a message",
+    str_detect(fail_msg(tested_df()), "\"stdev\" is chosen more than once")
+  )
+  session$setInputs(sd = "")
+  check("...until the other role is cleared", tested_df()$x[1] == 1.2)
+
   # Case numbers are rows of the upload, also after rows were excluded.
   gaps <- csv(c("label,x,n", "a,,25", "b,5.30,40", "c,,10", "d,4.10,25"))
   do.call(session$setInputs, modifyList(base, list(input_df = upload(gaps))))
