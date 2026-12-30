@@ -864,8 +864,21 @@ testServer(shinyAppFile("app.R"), {
   )
   check(
     "sequence summary has one row per case, in order",
-    identical(df_audit_seq()$x, c(4.1, 4.5))
+    identical(df_audit_seq()$x, c("4.10", "4.5"))
   )
+  # On screen, a mean of 0.456 was rounded to 0.46.
+  check("sequence summary shows the means as tested", {
+    read_as(c("x,n", "0.456,30", "4.10,25"), "ask")
+    str_detect(output$output_df_audit_seq, "0\\.456") &&
+      identical(
+        read.csv(
+          output$download_consistency_test_audit_seq,
+          colClasses = "character"
+        )$mean,
+        c("0.456", "4.10")
+      )
+  })
+  do.call(session$setInputs, modifyList(base, list(input_df = upload(steps))))
   check(
     "sequence plot on mixed precision is a message",
     silent(output$output_plot_seq)
@@ -1308,6 +1321,17 @@ testServer(shinyAppFile("app.R"), {
     "...unless it explains an earlier verdict",
     is.null(reasons(old_reason, "GRIM"))
   )
+  # Such columns were taken for results of an earlier test, whatever they held.
+  check("the user's own columns named like results survive the download", {
+    lines <- c("x,n,consistency,reason,digits_x", "4.10,25,0.83,typo?,7")
+    read_as(lines, "ask")
+    df <- read.csv(output$download_consistency_test)
+    isFALSE(df$consistency) &&
+      df$consistency_1 == 0.83 &&
+      df$reason == "typo?" &&
+      df$decimal_places_mean == 2 &&
+      df$decimal_places_mean_1 == 7
+  })
 
   # Case numbers are rows of the upload, also after rows were excluded.
   gaps <- csv(c("label,x,n", "a,,25", "b,5.30,40", "c,,10", "d,4.10,25"))
@@ -1374,6 +1398,48 @@ testServer(shinyAppFile("app.R"), {
   check(
     "...but not if other software has rewritten them",
     str_detect(fail_msg(tested_df()), "unclear which numbers .*\"3,456\"")
+  )
+
+  # Two hits or twenty: the summary didn't say how far the search went.
+  read_as(
+    c("x,sd,n,k", "4.1,1.2,25,1"),
+    ".",
+    name_test = "GRIMMER",
+    digits_x = 2,
+    items_col = "k",
+    dispersion = 3
+  )
+  check("downloads record all settings that affect them", {
+    by_case <- read.csv(output$download_consistency_test_summary)
+    seqs <- read.csv(output$download_consistency_test_audit_seq)
+    by_case$test_decimal_mark == "point" &&
+      by_case$test_items_averaged == "k" &&
+      by_case$test_decimal_places_mean == 2 &&
+      by_case$test_decimal_places_sd == 0 &&
+      is.null(by_case$test_dispersion) &&
+      seqs$test_dispersion == 3
+  })
+  check("...also those of duplicate analysis", {
+    files <- c(
+      output$download_duplicate_count,
+      output$download_duplicate_count_audit,
+      output$download_duplicate_count_colpair,
+      output$download_duplicate_count_colpair_audit,
+      output$download_duplicate_tally,
+      output$download_duplicate_tally_audit
+    )
+    all(vapply(files, FUN.VALUE = TRUE, \(file) {
+      all(read.csv(file)$test_decimal_mark == "point")
+    }))
+  })
+
+  # Without the count, one of two cases made a rate of 1.
+  read_as(c("x,sd,n", "0.41,0.49,25", "0.5,0.5,1"), "ask", name_test = "DEBIT")
+  check(
+    "DEBIT's summary says how many cases its rate covers",
+    df_audit()$all_cases == 2L &&
+      df_audit()$testable_cases == 1L &&
+      df_audit()$emp_incon == 1
   )
 
   # Columns from the first download piled up next to the new ones.

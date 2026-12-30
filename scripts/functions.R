@@ -65,7 +65,8 @@ result_labels <- function(percent) {
 rename_after_testing <- function(df, percent, case = NULL) {
   df$data_type <- NULL
   # Uploaded ones are worth keeping. They were set aside before testing.
-  names(df) <- str_remove(names(df), "^\\.(?=(data_type|reason)$)")
+  is_own <- names(df) %in% paste0(".", columns_of_test)
+  names(df)[is_own] <- str_remove(names(df)[is_own], "^\\.")
   if (!is.null(case)) {
     df <- as_tibble(c(list(case = case), as.list(df)), .name_repair = "minimal")
   }
@@ -557,6 +558,27 @@ format_after_upload <- function(df) {
   )
 }
 
+# Columns that scrutiny adds. The mappers error if the data already have them.
+columns_of_test <- c(
+  "consistency",
+  "exp_incon",
+  "reason",
+  "digits_x",
+  "digits_sd",
+  "items_averaged",
+  "data_type"
+)
+
+# Is this `consistency` column from an earlier test? The user's own may hold
+# anything else, such as a reliability of 0.83.
+is_earlier_verdict <- function(df) {
+  "consistency" %in%
+    names(df) &&
+    ("scrutiny_app_version" %in%
+      names(df) ||
+      all(df$consistency %in% c("TRUE", "FALSE", NA)))
+}
+
 # What the app adds to a download of test results. If such a file is uploaded, these
 # columns are about the earlier test, and would pile up next to the new ones.
 columns_of_download <- c(
@@ -568,6 +590,11 @@ columns_of_download <- c(
   "expected_inconsistency_rate_for_random_percentages",
   "test_rounding",
   "test_data_type",
+  "test_decimal_mark",
+  "test_items_averaged",
+  "test_decimal_places_mean",
+  "test_decimal_places_sd",
+  "test_dispersion",
   "scrutiny_app_version",
   "scrutiny_version"
 )

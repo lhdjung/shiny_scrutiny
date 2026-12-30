@@ -868,28 +868,17 @@ server <- function(input, output, session) {
       df[[items_col_name]] <- NULL
     }
 
-    # These can't be recomputed: they are the user's own. Set aside, because
-    # scrutiny adds columns of the same names, until rename_after_testing(). But
-    # next to a `consistency` column, `reason` explains an earlier verdict.
-    is_own <- names(df) == "data_type" |
-      (names(df) == "reason" & !"consistency" %in% names(df))
-    names(df)[is_own] <- paste0(".", names(df)[is_own])
-    # Columns that scrutiny adds itself make the mappers error, as in the
-    # app's own downloads. The test recomputes them anyway.
+    # Results of an earlier test are recomputed. `data_type` can't be.
+    if (is_earlier_verdict(df)) {
+      df <- select(df, -any_of(setdiff(columns_of_test, "data_type")))
+    }
     if ("scrutiny_app_version" %in% names(df)) {
       df <- select(df, -any_of(columns_of_download))
     }
-    df <- select(
-      df,
-      -any_of(c(
-        "consistency",
-        "exp_incon",
-        "reason",
-        "digits_x",
-        "digits_sd",
-        "items_averaged"
-      ))
-    )
+    # All others are the user's own. Set aside, because scrutiny adds columns of
+    # the same names, until rename_after_testing().
+    is_own <- names(df) %in% columns_of_test
+    names(df)[is_own] <- paste0(".", names(df)[is_own])
     if (!is.null(items)) {
       df$items_averaged <- as.integer(round(items))
     }
@@ -1104,7 +1093,7 @@ server <- function(input, output, session) {
     # GRIM's summary has the count already.
     if (input$name_test == "GRIM") {
       out$exp_incon <- rate(df$exp_incon)
-    } else if (input$name_test == "GRIMMER") {
+    } else {
       out <- mutate(out, testable_cases = sum(testable), .after = all_cases)
     }
     out
@@ -1196,7 +1185,11 @@ server <- function(input, output, session) {
     # NA, from which audit() would conclude that the number of hits is unknown.
     audits <- lapply(parts$out, function(part) {
       part$consistency[is_untestable(part)] <- FALSE
-      audit(part)
+      out <- audit(part)
+      # As tested: 4.1 would read as consistent, and 0.456 was shown as 0.46.
+      digits <- intersect(c("digits_x", "digits_sd"), names(part))
+      out[digits] <- part[rep(1L, nrow(out)), digits]
+      select(format_tested_values(out), -all_of(digits))
     })
     bind_rows(audits) |>
       mutate(case = cases, .before = 1L) |>
@@ -1302,11 +1295,39 @@ server <- function(input, output, session) {
 
   # Server: download handlers: consistency testing --------------------------
 
-  # Every other setting shows in the results themselves.
+  # Without these, the results can't be reproduced from the file. Not just
+  # `rounding` etc., which would overwrite an uploaded column of that name.
+  mark_setting <- reactive({
+    list(
+      test_decimal_mark = switch(
+        decimal_mark(),
+        "." = "point",
+        "," = "comma",
+        "none chosen"
+      )
+    )
+  })
   test_settings <- reactive({
-    # Not just `rounding` etc., which would overwrite an uploaded column of that
-    # name.
-    list(test_rounding = rounding_method(), test_data_type = "integer")
+    places <- \(value) if (isTruthy(value)) value else 0
+    c(
+      list(test_rounding = rounding_method(), test_data_type = "integer"),
+      mark_setting(),
+      list(
+        # The number, or the name of the column that has it
+        test_items_averaged = if (uses_items() && items_col_active()) {
+          chosen_cols()$items_col
+        } else {
+          effective_items()
+        },
+        test_decimal_places_mean = places(input$digits_x)
+      ),
+      if (input$name_test != "GRIM") {
+        list(test_decimal_places_sd = places(input$digits_sd))
+      }
+    )
+  })
+  test_settings_seq <- reactive({
+    c(test_settings(), list(test_dispersion = dispersion_steps()))
   })
 
   # The name of a downloaded file will be "<input file name (without
@@ -1367,7 +1388,7 @@ server <- function(input, output, session) {
           format_tested_values() |>
           rename_after_testing_seq(percent()),
         file,
-        test_settings()
+        test_settings_seq()
       )
     }
   )
@@ -1385,7 +1406,7 @@ server <- function(input, output, session) {
         df_audit_seq() |>
           rename_after_audit_seq(percent()),
         file,
-        test_settings()
+        test_settings_seq()
       )
     }
   )
@@ -1401,7 +1422,8 @@ server <- function(input, output, session) {
       write_download(
         duplicate_count_df() |>
           rename_duplicate_count_df(),
-        file
+        file,
+        mark_setting()
       )
     }
   )
@@ -1419,7 +1441,8 @@ server <- function(input, output, session) {
         duplicate_count_df() |>
           audit() |>
           rename_duplicate_summary("count"),
-        file
+        file,
+        mark_setting()
       )
     }
   )
@@ -1433,7 +1456,8 @@ server <- function(input, output, session) {
       write_download(
         duplicate_count_colpair_df() |>
           rename_duplicate_count_colpair_df(),
-        file
+        file,
+        mark_setting()
       )
     }
   )
@@ -1451,7 +1475,8 @@ server <- function(input, output, session) {
         duplicate_count_colpair_df() |>
           audit() |>
           rename_duplicate_summary("count_colpair"),
-        file
+        file,
+        mark_setting()
       )
     }
   )
@@ -1464,7 +1489,8 @@ server <- function(input, output, session) {
     content = function(file) {
       write_download(
         duplicate_tally_df(),
-        file
+        file,
+        mark_setting()
       )
     }
   )
@@ -1482,7 +1508,8 @@ server <- function(input, output, session) {
         duplicate_tally_df() |>
           audit() |>
           rename_duplicate_summary("tally"),
-        file
+        file,
+        mark_setting()
       )
     }
   )
