@@ -325,10 +325,6 @@ write_download <- function(df, file, settings = list()) {
 # for their trailing zeros would sort as text, 10.92 before 4.10. As a factor,
 # they sort by its levels.
 long_table <- function(df, rownames = FALSE) {
-  is_number_text <- function(col) {
-    is.character(col) &&
-      !anyNA(suppressWarnings(as.numeric(col[!is.na(col)])))
-  }
   sort_by_value <- function(col) {
     factor(col, levels = unique(col[order(as.numeric(col))]))
   }
@@ -366,6 +362,12 @@ styled_table_div <- function(output_id) {
 # uses some code from the `?integer` documentation.
 is_whole_number <- function(x, tolerance = .Machine$double.eps^0.5) {
   abs(x - round(x)) < tolerance
+}
+
+# A text column in which every value is a number
+is_number_text <- function(col) {
+  is.character(col) &&
+    !anyNA(suppressWarnings(as.numeric(col[!is.na(col)])))
 }
 
 # For type_convert() after plain_numbers(), which leaves no commas in numbers. By
@@ -413,11 +415,12 @@ detect_decimal_mark <- function(df, delim = "") {
 }
 
 # Numbers as R writes them, but still as text: a decimal point and no thousands
-# separators. `mark` only decides the ambiguous ones. Other text is left alone.
+# separators. `mark` only decides the ambiguous ones; if it is NA, they stay as
+# they are. Other text is left alone.
 plain_numbers <- function(values, mark) {
   ambiguous <- is_ambiguous(values)
-  has_comma <- needs_point(swap_marks(values)) | (ambiguous & mark == ",")
-  has_point <- needs_point(values) | (ambiguous & mark == ".")
+  has_comma <- needs_point(swap_marks(values)) | (ambiguous & mark %in% ",")
+  has_point <- needs_point(values) | (ambiguous & mark %in% ".")
   values[has_comma] <- swap_marks(values[has_comma])
   is_number <- has_comma | has_point
   values[is_number] <- str_remove_all(values[is_number], ",")
@@ -431,7 +434,7 @@ ambiguous_message <- function(values) {
   thousands <- str_remove(example, "[.,]")
   has_point <- str_detect(example, fixed("."))
   paste0(
-    "ERROR: These numbers can be read in two ways: ",
+    "These numbers can be read in two ways: ",
     quote_values(values),
     ". With a decimal point, \"",
     example,
@@ -440,6 +443,21 @@ ambiguous_message <- function(values) {
     ". With a decimal comma, it is ",
     if (has_point) thousands else decimal,
     ". Choose the decimal mark on the \"Data upload\" page."
+  )
+}
+
+# The app says how it read such numbers, so that the user can object.
+settled_message <- function(values, mark) {
+  paste0(
+    "Read with a decimal ",
+    if (mark == ".") "point" else "comma",
+    ", which the data show: ",
+    quote_values(values),
+    ". For example, \"",
+    values[1L],
+    "\" is ",
+    plain_numbers(values[1L], mark),
+    ". If this is wrong, choose the decimal mark on the left."
   )
 }
 

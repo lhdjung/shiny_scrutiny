@@ -254,6 +254,7 @@ ui <- page_navbar(
           "Your data, with the columns chosen on the left renamed to x, sd, \
           and n. The row numbers are the case numbers in the test results."
         ),
+        uiOutput("decimal_mark_note"),
         DT::DTOutput("uploaded_data")
       )
     )
@@ -550,8 +551,8 @@ server <- function(input, output, session) {
     }
   })
 
-  # Rename the chosen columns and give each column its type:
-  user_data <- reactive({
+  # The data with the chosen columns renamed, but every value as uploaded:
+  named_data <- reactive({
     out <- raw_data()$df
 
     # Without this, the second key would look like a leftover choice below, and
@@ -591,45 +592,84 @@ server <- function(input, output, session) {
       out <- rename(out, !!key := !!name_given)
     }
 
-    # `x` and `sd` stay as uploaded; everything else gets its natural type.
-    if (!input$use_example_data_pigs5) {
-      delim <- raw_data()$delim
-      cols_key <- intersect(
-        c(names(chosen)[nzchar(chosen)], chosen_cols()$items_col),
-        names(out)
-      )
-      mark <- unname(c(Point = ".", Comma = ",")[input$decimal_mark])
+    out
+  })
+
+  # The columns that the consistency tests read, by their new names:
+  cols_tested <- reactive({
+    chosen <- unlist(chosen_cols()[c("x", "sd", "n")])
+    intersect(
+      c(names(chosen)[nzchar(chosen)], chosen_cols()$items_col),
+      names(named_data())
+    )
+  })
+
+  # How to read numbers like "1,200", which can be 1200 or 1.2. A wrong guess can
+  # flip a verdict or hide a duplicate, so the app makes none: unless the user
+  # chose the mark, it has to show in the tested columns or in the column itself.
+  # `marks` has the mark by column, or NA. `tested` and `other` are the numbers
+  # the user must decide about: the tests only need the former, but duplicate
+  # analysis compares all columns. `settled` are those that the data decided.
+  decimal_marks <- reactive({
+    # The example data has no such numbers.
+    if (input$use_example_data_pigs5) {
+      return(NULL)
+    }
+    df <- named_data()
+    delim <- uploaded()$delim
+    marks <- set_names(rep(NA_character_, ncol(df)), names(df))
+    if (input$decimal_mark != "Detect") {
+      marks[] <- c(Point = ".", Comma = ",")[[input$decimal_mark]]
+      return(list(marks = marks))
+    }
+    tested <- cols_tested()
+    unclear <- list()
+    settled <- list()
+    for (col in names(df)) {
+      values <- df[[col]][is_ambiguous(df[[col]])]
+      # Text stays as uploaded, so its numbers don't matter.
+      is_number <- col %in% tested || is_number_text(plain_numbers(df[[col]], "."))
+      if (length(values) == 0L || !is_number) {
+        next
+      }
+      mark <- detect_decimal_mark(df[union(tested, col)], delim)
+      marks[[col]] <- mark
       if (is.na(mark)) {
-        # A wrong guess can flip a verdict, so the user has to choose unless the
-        # tested columns show the mark. Even then, a sample size like 1.000 may
-        # be either 1 or 1000.
-        mark <- detect_decimal_mark(out[cols_key], delim)
-        values <- unlist(out[cols_key], use.names = FALSE)
-        counts <- unlist(
-          out[setdiff(cols_key, c("x", "sd"))],
-          use.names = FALSE
-        )
-        unclear <- if (is.na(mark)) {
-          values[is_ambiguous(values)]
-        } else {
-          counts[is_ambiguous(counts, mark)]
-        }
-        if (length(unclear) > 0L) {
-          validate(ambiguous_message(unclear))
-        }
-        # The other columns are not tested, so here, a guess will do.
-        mark <- coalesce(
-          mark,
-          detect_decimal_mark(out, delim),
-          if (delim == ";") "," else "."
-        )
+        unclear[[col]] <- values
+        next
+      }
+      # Even if the mark is known, a count like 1.000 may be either 1 or 1000.
+      if (col %in% setdiff(tested, c("x", "sd"))) {
+        unclear[[col]] <- values[is_ambiguous(values, mark)]
+      }
+      # A point can't group thousands where commas separate the columns.
+      if (delim == ",") {
+        values <- values[is_ambiguous(values, ",")]
+      }
+      settled[[mark]] <- c(settled[[mark]], values)
+    }
+    is_tested <- names(unclear) %in% tested
+    list(
+      marks = marks,
+      tested = unlist(unclear[is_tested], use.names = FALSE),
+      other = unlist(unclear[!is_tested], use.names = FALSE),
+      settled = settled
+    )
+  })
+
+  # Give each column its type. `x` and `sd` stay text, for their trailing zeros.
+  user_data <- reactive({
+    out <- named_data()
+    if (!input$use_example_data_pigs5) {
+      if (length(decimal_marks()$tested) > 0L) {
+        validate(paste("ERROR:", ambiguous_message(decimal_marks()$tested)))
       }
       plain <- out
-      plain[] <- lapply(out, plain_numbers, mark = mark)
+      plain[] <- Map(plain_numbers, out, decimal_marks()$marks)
       cols_precise <- intersect(c("x", "sd"), names(out))
       # Also if a word among them keeps the whole column text: the numbers next to
       # it are fine.
-      cols_plain <- union(cols_precise, cols_key)
+      cols_plain <- union(cols_precise, cols_tested())
       out[cols_plain] <- plain[cols_plain]
       cols_other <- setdiff(names(out), cols_precise)
       if (length(cols_other) > 0L) {
@@ -741,8 +781,30 @@ server <- function(input, output, session) {
     }
   })
 
-  # Display uploaded data:
-  output$uploaded_data <- DT::renderDT(long_table(user_data(), rownames = TRUE))
+  # Display uploaded data. While the app asks for the decimal mark, show the
+  # values as uploaded, so that the user can tell.
+  output$uploaded_data <- DT::renderDT({
+    is_unclear <- length(decimal_marks()$tested) > 0L
+    long_table(if (is_unclear) named_data() else user_data(), rownames = TRUE)
+  })
+
+  # Which numbers need a decimal mark, and how were the others read?
+  output$decimal_mark_note <- renderUI({
+    marks <- decimal_marks()
+    unclear <- c(marks$tested, marks$other)
+    htmltools::tagList(
+      if (length(unclear) > 0L) {
+        tags$p(
+          class = "text-warning-emphasis",
+          paste("\u26a0", ambiguous_message(unclear))
+        )
+      },
+      lapply(names(marks$settled), \(mark) {
+        values <- setdiff(marks$settled[[mark]], unclear)
+        if (length(values) > 0L) tags$p(settled_message(values, mark))
+      })
+    )
+  })
 
   # Server: consistency testing -------------------------------------------
 
@@ -1217,6 +1279,9 @@ server <- function(input, output, session) {
   # (Decimal commas in `x` / `sd` are already normalised to points.)
   duplicate_data <- reactive({
     df <- user_data()
+    if (length(decimal_marks()$other) > 0L) {
+      validate(paste("ERROR:", ambiguous_message(decimal_marks()$other)))
+    }
     cols <- intersect(c("x", "sd"), names(df))
     df[cols] <- suppressMessages(type_convert(df[cols], locale = locale_plain))
     df

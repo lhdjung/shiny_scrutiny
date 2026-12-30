@@ -122,7 +122,10 @@ check("only ambiguous numbers depend on the decimal mark", {
     identical(plain_numbers(c("1,200", "-1.200"), "."), c("1200", "-1.200")) &&
     identical(plain_numbers(c("1,200", "-1.200"), ","), c("1.200", "-1200"))
 })
-
+check(
+  "without a decimal mark, they stay as they are",
+  identical(plain_numbers(c("1,200", "4,10"), NA), c("1,200", "4.10"))
+)
 check(
   "large numbers are spelled out in the question",
   str_detect(ambiguous_message("100,000"), "is 100000\\. With .* it is 100\\.")
@@ -496,8 +499,10 @@ testServer(shinyAppFile("app.R"), {
   }
   whole <- c("x,n,refs", "45,\"1,000\",\"3,12\"", "46,\"2,000\",4")
   check("n = 1,000 next to whole means is asked about", asks(whole, "1,000"))
-  check("...also in the preview, where the setting is", {
-    inherits(tryCatch(user_data(), error = identity), "shiny.silent.error")
+  check("...next to the setting, above the values as uploaded", {
+    str_detect(output$decimal_mark_note$html, "can be read in two ways") &&
+      !inherits(tryCatch(output$uploaded_data, error = identity), "error") &&
+      identical(named_data()$n, c("1,000", "2,000"))
   })
   check("a point makes it 1000", read_as(whole, "Point") == "45 1000 / 46 2000")
   check("a comma makes it 1", read_as(whole, "Comma") == "45 1 / 46 2")
@@ -548,6 +553,7 @@ testServer(shinyAppFile("app.R"), {
   check("...nor do keys that aren't chosen", {
     read_as(c("x,sd,n", "45,\"1,200\",25"), "Detect", sd = "") == "45 25"
   })
+  # Duplicate analysis compares all columns, so it asks about the others, too.
   dup_msg <- function(...) {
     read_as(...)
     tryCatch(
@@ -555,6 +561,38 @@ testServer(shinyAppFile("app.R"), {
       error = conditionMessage
     )
   }
+  other <- c("x,n,other", "45,25,\"1,200\"", "46,1200,7")
+  check("...but duplicate analysis does", {
+    str_detect(dup_msg(other, "Detect"), "can be read in two ways") &&
+      identical(user_data()$other[1], "1,200")
+  })
+  check("a point makes 1,200 a duplicate of 1200", {
+    dup_msg(other, "Point") == "1200 45 46 25 7"
+  })
+  check("a comma doesn't", str_detect(dup_msg(other, "Comma"), "\\b1\\.2\\b"))
+  # A 3,12 among references says nothing about the other columns.
+  check("an unrelated column doesn't settle it", {
+    str_detect(
+      dup_msg(
+        c("x,n,other,refs", "45,25,\"1,200\",\"3,12\"", "46,40,7,4"),
+        "Detect"
+      ),
+      "can be read in two ways"
+    )
+  })
+  check("text columns don't raise the question", {
+    dup_msg(c("x,n,note", "45,25,\"1,200\"", "46,40,see p. 4"), "Detect") |>
+      str_detect(fixed("1,200"))
+  })
+  check("the upload page says how a settled number was read", {
+    read_as(c("x,n", "4.10,\"1,000\""), "Detect")
+    html <- output$decimal_mark_note$html
+    str_detect(html, "decimal point") && str_detect(html, "is 1000\\.")
+  })
+  check("...but not if there is no question", {
+    read_as(c("x,n", "4.120,25"), "Detect")
+    !nzchar(output$decimal_mark_note$html)
+  })
   check("a word in the column doesn't make 1,200 a bad sample size", {
     msg <- read_as(c("x,n", "4.10,\"1,200\"", "5.30,n.r."), "Detect")
     str_detect(msg, "Found: \"n.r.\"$")
