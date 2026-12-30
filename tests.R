@@ -13,6 +13,9 @@ suppressMessages({
 })
 source("scripts/functions.R")
 
+# Show each warning where it occurs. At the end, R only counts them.
+options(warn = 1)
+
 check <- function(label, expr) {
   stopifnot(isTRUE(expr))
   cat("ok:", label, "\n")
@@ -94,14 +97,14 @@ check(
 # Only strings that can't be misread are numbers before the user has chosen a
 # decimal mark. All others are unclear if any choice makes them a number.
 plain <- c("25", "4.10", "0.812", ".05", "-3.5", "1234.567", "2.5e-16", "0")
+both <- c("1,234.5", "1.234,5", "1,234.567", "-1.234.567,89")
 unclear <- c(
   "1,200",
   "1.200",
   "-1.200",
   "4,10",
   "0,812",
-  "1,234,567",
-  "1.234,5"
+  "1,234,567"
 )
 text <- c(
   "1,2,3",
@@ -128,7 +131,14 @@ text <- c(
 check("standard numbers are read as they are", {
   identical(read_numbers(plain, "ask"), plain) && !any(is_unclear(plain))
 })
-check("strings with two readings, or a comma, are left to the user", {
+check("strings with both marks can only be read in one way", {
+  !any(is_unclear(both)) &&
+    identical(
+      read_numbers(both, "ask"),
+      c("1234.5", "1234.5", "1234.567", "-1234567.89")
+    )
+})
+check("strings with two readings, or only commas, are left to the user", {
   all(is.na(read_numbers(unclear, "ask"))) && all(is_unclear(unclear))
 })
 check("anything else is text, whatever the mark", {
@@ -145,11 +155,11 @@ check("missing values are neither", {
 check("a chosen mark reads only what is written that way", {
   identical(
     read_numbers(unclear, "."),
-    c("1200", "1.200", "-1.200", NA, NA, "1234567", NA)
+    c("1200", "1.200", "-1.200", NA, NA, "1234567")
   ) &&
     identical(
       read_numbers(unclear, ","),
-      c("1.200", "1200", "-1200", "4.10", "0.812", NA, "1234.5")
+      c("1.200", "1200", "-1200", "4.10", "0.812", NA)
     ) &&
     is.na(read_numbers("4.10", ","))
 })
@@ -210,6 +220,13 @@ check(
   "text numbers sort by value in tables",
   identical(levels(sorted$x$data$x), c("4.10", "9.05", "10.92")) &&
     is.character(sorted$x$data$id)
+)
+check(
+  "...also with thousands separators",
+  identical(
+    levels(long_table(tibble(n = c("900", "1,200", "1,100")))$x$data$n),
+    c("900", "1,100", "1,200")
+  )
 )
 
 # Audit renaming is by name, so an extra upstream column keeps its own name
@@ -573,6 +590,15 @@ testServer(shinyAppFile("app.R"), {
       str_detect(note(), "left as text: \"3,12\"")
   })
   check("a comma makes it 1", read_as(whole, ",") == "45 1 / 46 2")
+  # 3456 passes any test, so a wrong choice must not go unnoticed.
+  check("the note says how the chosen mark reads such numbers", {
+    read_as(c("x,n", "3.456,50"), ",") == "3456 50" &&
+      str_detect(note(), "decimal comma, as chosen: \"3.456\" is 3456\\.")
+  })
+  check("numbers with both marks raise no question", {
+    read_as(c("x;n", "4.10;1,200.0", "4.20;1.300,0"), "ask") ==
+      "4.10 1200 / 4.20 1300"
+  })
   check("means of 1,200 and 4,10 are asked about", {
     asks(c("x;n", "1,200;25"), "1,200") && asks(c("x;n", "4,10;25"), "4,10")
   })
@@ -1324,6 +1350,30 @@ testServer(shinyAppFile("app.R"), {
   check(
     "a download can be uploaded and tested again",
     all(read.csv(output$download_consistency_test)$test_rounding == "up")
+  )
+
+  # The app asked how to read three decimal places that it had written itself.
+  for (name_test in c("GRIM", "GRIMMER")) {
+    read_as(c("x,sd,n", "3.456,1.234,50"), ".", name_test = name_test)
+    own_download <- output$download_consistency_test
+    session$setInputs(
+      input_df = upload(own_download),
+      x = "mean",
+      decimal_mark = "ask"
+    )
+    check(
+      paste("means in a", name_test, "download are read without asking"),
+      identical(tested_df()$x, 3.456) && test_input()$digits_x == 3L
+    )
+  }
+  check("...as are SDs, if they were tested", tested_df()$sd == 1.234)
+  # A spreadsheet that writes decimal commas may have saved the file since.
+  resaved <- readLines(own_download) |>
+    str_replace_all(c("," = ";", "(\\d)\\.(\\d{3};)" = "\\1,\\2"))
+  session$setInputs(input_df = upload(csv(resaved)))
+  check(
+    "...but not if other software has rewritten them",
+    str_detect(fail_msg(tested_df()), "unclear which numbers .*\"3,456\"")
   )
 
   # Columns from the first download piled up next to the new ones.

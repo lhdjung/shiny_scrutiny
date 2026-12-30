@@ -329,7 +329,7 @@ long_table <- function(df, rownames = FALSE) {
     is.character(col) && !anyNA(number_text(col[!is.na(col)], "."))
   }
   sort_by_value <- function(col) {
-    factor(col, levels = unique(col[order(as.numeric(col))]))
+    factor(col, levels = unique(col[order(as.numeric(number_text(col, ".")))]))
   }
   DT::datatable(
     mutate(df, across(where(is_number_text), sort_by_value)),
@@ -363,7 +363,9 @@ styled_table_div <- function(output_id) {
 
 # A string only counts as a number if there is no doubt which one it denotes. The
 # other values and the column separator are no evidence. Either the string is
-# clear by itself, or the user has to choose the decimal mark. Anything else is
+# clear by itself, like "4.10" or "1.234,5", or the user has to choose the decimal
+# mark. Only the means and SDs in the app's own downloads are known to have
+# points. Anything else is
 # text and stays as uploaded: "1,2,3", "5'11", "1 200", "45%".
 
 # A number as R writes it, for `mark` "." or ",". Returned as text, because a
@@ -387,11 +389,13 @@ number_text <- function(values, mark) {
 }
 
 # Would a string be a number if only the decimal mark were known? Not if it is one
-# already, like "4.10", unless it can also be read differently, like "1.200".
+# already, like "4.10", unless it can also be read differently, like "1.200". Nor
+# if it has both marks: "1,234.5" and "1.234,5" can each be read in one way only.
 is_unclear <- function(values) {
   point <- number_text(values, ".")
   comma <- number_text(values, ",")
-  is_clear <- point == values & (is.na(comma) | comma == point)
+  has_both <- str_detect(values, "\\.") & str_detect(values, ",")
+  is_clear <- has_both | (point == values & (is.na(comma) | comma == point))
   (!is.na(point) | !is.na(comma)) & !is_clear %in% TRUE
 }
 
@@ -401,15 +405,39 @@ read_numbers <- function(values, mark) {
   if (mark != "ask") {
     return(number_text(values, mark))
   }
-  replace(number_text(values, "."), is_unclear(values), NA)
+  numbers <- coalesce(number_text(values, "."), number_text(values, ","))
+  replace(numbers, is_unclear(values), NA)
 }
 
-# The strings in a data frame that the user must decide about
-find_unclear <- function(df, mark) {
-  if (mark != "ask") {
+# The strings in a data frame that the user must decide about. `marks` is one for
+# all columns or one for each.
+find_unclear <- function(df, marks) {
+  unclear <- Map(
+    \(col, mark) if (mark == "ask") col[is_unclear(col)],
+    df,
+    marks
+  )
+  unlist(unclear, use.names = FALSE)
+}
+
+# Those that the user's choice decided: the other mark makes them another number.
+find_decided <- function(df, mark) {
+  if (mark == "ask") {
     return(character(0L))
   }
-  unlist(lapply(df, \(col) col[is_unclear(col)]), use.names = FALSE)
+  text <- unlist(df, use.names = FALSE)
+  text[(number_text(text, ".") != number_text(text, ",")) %in% TRUE]
+}
+
+# The app writes the means and SDs that it tested with a decimal point, and their
+# decimal places next to them. A comma shows that other software has saved the
+# file since, so that the point can't be relied on.
+is_written_by_app <- function(df) {
+  if (!"scrutiny_app_version" %in% names(df)) {
+    return(rep(FALSE, ncol(df)))
+  }
+  has_comma <- vapply(df, \(col) any(str_detect(col, ","), na.rm = TRUE), TRUE)
+  paste0("decimal_places_", names(df)) %in% names(df) & !has_comma
 }
 
 # Those that would be numbers with the other decimal mark, not the chosen one.
@@ -429,27 +457,42 @@ name_mark <- function(mark) {
   if (mark == ".") "a decimal point" else "a decimal comma"
 }
 
+# What a string is with this decimal mark, for a message
+spell_reading <- function(value, mark) {
+  number <- as.numeric(number_text(value, mark))
+  # Not 1e+05
+  if (is.na(number)) {
+    "not a number"
+  } else {
+    format(number, scientific = FALSE, digits = 15L)
+  }
+}
+
 unclear_message <- function(values) {
   example <- values[1L]
-  reading <- function(mark) {
-    number <- as.numeric(number_text(example, mark))
-    # Not 1e+05
-    if (is.na(number)) {
-      "not a number"
-    } else {
-      format(number, scientific = FALSE, digits = 15L)
-    }
-  }
   paste0(
     "It is unclear which numbers these are: ",
     quote_values(values),
     ". With a decimal point, \"",
     example,
     "\" is ",
-    reading("."),
+    spell_reading(example, "."),
     ". With a decimal comma, it is ",
-    reading(","),
+    spell_reading(example, ","),
     ". Choose the decimal mark on the \"Data upload\" page."
+  )
+}
+
+# A wrong choice can make 3456 of 3.456, which passes any test.
+decided_message <- function(values, mark) {
+  paste0(
+    "Read with ",
+    name_mark(mark),
+    ", as chosen: \"",
+    values[1L],
+    "\" is ",
+    spell_reading(values[1L], mark),
+    ". If this is wrong, change the decimal mark."
   )
 }
 

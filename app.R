@@ -605,14 +605,21 @@ server <- function(input, output, session) {
     if (input$use_example_data_pigs5) "." else input$decimal_mark
   })
 
-  # The number in each cell, still as text for its trailing zeros. NA if it holds
-  # none, or if that is unclear.
-  numbers <- reactive({
-    lapply(named_data(), read_numbers, mark = decimal_mark())
+  # The same by column. The app needn't ask about numbers it wrote itself.
+  decimal_marks <- reactive({
+    df <- named_data()
+    marks <- set_names(rep(decimal_mark(), ncol(df)), names(df))
+    # By their names in the file, which has the columns in the same order
+    marks[marks == "ask" & is_written_by_app(raw_data())] <- "."
+    marks
   })
 
+  # The number in each cell, still as text for its trailing zeros. NA if it holds
+  # none, or if that is unclear.
+  numbers <- reactive(Map(read_numbers, named_data(), decimal_marks()))
+
   # What the user must decide about before all columns can be compared
-  unclear <- reactive(find_unclear(named_data(), decimal_mark()))
+  unclear <- reactive(find_unclear(named_data(), decimal_marks()))
 
   # Columns become numeric if they only hold numbers. Otherwise, they stay as
   # uploaded. `x` and `sd` always stay text, for their trailing zeros.
@@ -731,16 +738,19 @@ server <- function(input, output, session) {
   # Display uploaded data:
   output$uploaded_data <- DT::renderDT(long_table(user_data(), rownames = TRUE))
 
-  # Which values need a decimal mark, and which don't fit the chosen one?
+  # Which values need a decimal mark, how did the chosen one read them, and which
+  # don't fit it?
   output$decimal_mark_note <- renderUI({
     # If there is nothing to show, the table below says why.
     df <- tryCatch(named_data(), error = \(e) NULL)
     if (is.null(df)) {
       return()
     }
+    decided <- find_decided(df, decimal_mark())
     misfits <- find_misfits(df, numbers(), decimal_mark())
     messages <- c(
       if (length(unclear()) > 0L) unclear_message(unclear()),
+      if (length(decided) > 0L) decided_message(decided, decimal_mark()),
       if (length(misfits) > 0L) misfit_message(misfits, decimal_mark())
     )
     htmltools::tagList(lapply(messages, \(message) {
@@ -812,7 +822,7 @@ server <- function(input, output, session) {
     tested <- lapply(numbers()[cols_tested], `[`, case)
 
     # Nothing is tested until every value is a number beyond doubt.
-    unclear <- find_unclear(as_uploaded, decimal_mark())
+    unclear <- find_unclear(as_uploaded, decimal_marks()[cols_tested])
     if (length(unclear) > 0L) {
       validate(paste("ERROR:", unclear_message(unclear)))
     }
