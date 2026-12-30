@@ -55,15 +55,29 @@ check(
   )$consistency[1]
 )
 
-# `input$digits_x` / `input$digits_sd` is the floor, used when readr already
-# dropped the zeros.
+# `input$digits_x` / `input$digits_sd` is the number of decimal places that the
+# source reported, used when software has dropped zeros or added some.
 check("user-declared digits win", all(digits_declared(c(4.1, 5.3), 2) == 2))
 check(
-  "digits are declared per row, floored by the user's value",
-  identical(digits_declared(c(4.123, 5.3), 2), c(3L, 2L))
+  "declared digits restore zeros and drop padding, but keep other decimals",
+  identical(
+    digits_declared(c("4.123", "5.3", "1.710", "3.200"), 2),
+    c(3L, 2L, 2L, 2L)
+  )
 )
 check(
-  "a blank digits field means no floor",
+  "without declared digits, zeros count as uploaded",
+  identical(digits_declared(c("1.710", "5.3"), 0), c(3L, 1L))
+)
+check("padding is suspected if most values end in zero", {
+  identical(digits_without_padding(c("1.710", "3.200", "0.137")), 2L) &&
+    identical(digits_without_padding(c("45.0", "52.0")), 0L) &&
+    is.null(digits_without_padding(c("4.10", "5.23", "3.47"))) &&
+    is.null(digits_without_padding(c("4.10", "5.3", "3.20"))) &&
+    is.null(digits_without_padding("4.10"))
+})
+check(
+  "a blank digits field means as uploaded",
   all(digits_declared(c(4.1), NA) == 1)
 )
 check(
@@ -941,7 +955,8 @@ testServer(shinyAppFile("app.R"), {
   )
   check(
     "the SD note names the SD setting",
-    grepl("zeros \\(SD\\)", output$precision_note$html)
+    grepl("places \\(SD\\)", output$precision_note$html) &&
+      !grepl("places \\(mean\\)", output$precision_note$html)
   )
   session$setInputs(digits_sd = 3)
   check(
@@ -949,6 +964,30 @@ testServer(shinyAppFile("app.R"), {
     all(test_input()$digits_x == 2L)
   )
   check("row 2's mean stays consistent", isTRUE(tested_df()$consistency[2]))
+
+  # Zeros added by a spreadsheet flagged correct means, without a word: 1.71 is
+  # consistent at n = 51, but 1.710 is not.
+  padded <- c("x;n", "1,710;51", "3,240;50", "0,137;51", "2,200;50")
+  read_as(padded, ",")
+  check(
+    "padded zeros get a note that says what to set",
+    isFALSE(tested_df()$consistency[1]) &&
+      str_detect(output$precision_note$html, "end in zero at 3") &&
+      str_detect(output$precision_note$html, "\\(mean\\).* to 2\\.")
+  )
+  session$setInputs(digits_x = 2)
+  check(
+    "...which drops them, but no other decimals",
+    identical(test_input()$digits_x, c(2L, 2L, 3L, 2L)) &&
+      isTRUE(tested_df()$consistency[1]) &&
+      identical(results_display()$Mean, c("1.71", "3.24", "0.137", "2.20"))
+  )
+  # The note about mixed precision would have said to set it to 3 again.
+  check(
+    "...and names what doesn't fit the setting",
+    str_detect(output$precision_note$html, "1 value\\(s\\) .* more decimal") &&
+      !str_detect(output$precision_note$html, "to 3")
+  )
 
   # Duplicate analysis compares `x` / `sd` with the other columns on equal
   # terms: "5.30" kept as text never matched 5.3 typed as a number.

@@ -606,11 +606,36 @@ max_digits <- 9L
 
 # Decimal places to declare to scrutiny, one per row: since 1.0.0 it takes them
 # as an explicit argument rather than inferring them from trailing zeros in
-# strings. Each value is tested at the precision it still shows, or at the
-# user's "Restore decimal zeros" value, whichever is greater.
-digits_declared <- function(col, digits_min) {
-  floor_digits <- if (isTRUE(digits_min >= 0)) as.integer(digits_min) else 0L
-  pmax(floor_digits, decimal_places(col), na.rm = TRUE)
+# strings. Each value is tested at the precision it shows, unless the user knows
+# how many decimal places were reported. Then, zeros missing from that number are
+# restored, and those beyond it are padding: as a number, 1.710 has none. Other
+# decimals beyond it still count.
+digits_declared <- function(col, digits_reported) {
+  if (!isTRUE(digits_reported > 0)) {
+    return(pmax(0L, decimal_places(col), na.rm = TRUE))
+  }
+  pmax(
+    as.integer(digits_reported),
+    decimal_places(as.numeric(col)),
+    na.rm = TRUE
+  )
+}
+
+# Spreadsheets pad all values in a column to the same number of decimal places.
+# Only one in ten should end in zero by chance, so if most do, the last place may
+# never have been reported. Returns how many places the values show without that
+# padding, or NULL if nothing suggests it.
+digits_without_padding <- function(col) {
+  digits <- decimal_places(col)
+  ends_in_zero <- digits > 0L & str_detect(col, "0$")
+  if (
+    length(unique(digits)) != 1L ||
+      sum(ends_in_zero) < 2L ||
+      mean(ends_in_zero) <= 0.5
+  ) {
+    return(NULL)
+  }
+  max(decimal_places(as.numeric(col[ends_in_zero])))
 }
 
 # A double can't carry trailing zeros, so a mean tested as 4.10 would display

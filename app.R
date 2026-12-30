@@ -129,34 +129,34 @@ ui <- page_navbar(
         uiOutput("items_conflict_warning"),
         uiOutput("items_column_hint")
       ),
-      # One per column: a floor raised for lost zeros in one column would pad
+      # One per column: a number raised for lost zeros in one column would pad
       # correctly reported values in the other, flagging them falsely.
       numericInput(
         "digits_x",
-        label = "Restore decimal zeros (mean):",
+        label = "Reported decimal places (mean):",
         value = 0L,
         min = 0,
         max = max_digits
       ) |>
         tooltip(
-          "Decimal numbers may have lost trailing zeros, but these are \
-          important when testing for consistency. Each mean is tested at \
-          the number of decimal places it shows or the number chosen here, \
-          whichever is greater."
+          "Software may drop trailing zeros or add them, but they are \
+          important when testing for consistency. If you know how many \
+          decimal places the source reported, enter it here: with 2, both \
+          4.1 and 4.100 are tested as 4.10. Other decimals are kept, as in \
+          4.125. With 0, each mean is tested as uploaded."
         ),
       conditionalPanel(
         "input.name_test !== 'GRIM'",
         numericInput(
           "digits_sd",
-          label = "Restore decimal zeros (SD):",
+          label = "Reported decimal places (SD):",
           value = 0L,
           min = 0,
           max = max_digits
         ) |>
           tooltip(
-            "As above, for the standard deviations: each is tested at the \
-            number of decimal places it shows or the number chosen here, \
-            whichever is greater."
+            "As above, for the standard deviations. With 0, each is tested \
+            as uploaded."
           )
       ),
       selectInput(
@@ -639,9 +639,9 @@ server <- function(input, output, session) {
 
   # A new upload means the user wants to see it, not the example data, which
   # would otherwise keep silently taking precedence. Settings that describe the
-  # last file say nothing about this one: zeros restored for the old means would
-  # flag correct new ones, as would taking them for percentages, and too many items
-  # clear real inconsistencies.
+  # last file say nothing about this one: the old number of decimal places would
+  # flag correct new means, as would taking them for percentages, and too many
+  # items clear real inconsistencies.
   observeEvent(input$input_df, {
     updateCheckboxInput(session, "use_example_data_pigs5", value = FALSE)
     updateSelectInput(session, "decimal_mark", selected = "ask")
@@ -652,8 +652,8 @@ server <- function(input, output, session) {
     was_set <- c(
       "Decimal mark" = !identical(input$decimal_mark, "ask"),
       "Mean or percentage?" = !identical(input$mean_percent, "Mean"),
-      "Restore decimal zeros (mean)" = isTRUE(input$digits_x != 0),
-      "Restore decimal zeros (SD)" = isTRUE(input$digits_sd != 0),
+      "Reported decimal places (mean)" = isTRUE(input$digits_x != 0),
+      "Reported decimal places (SD)" = isTRUE(input$digits_sd != 0),
       "Items averaged per score" = isTRUE(input$items != 1)
     )
     if (any(was_set)) {
@@ -923,7 +923,7 @@ server <- function(input, output, session) {
     df <- testable_data()
     case <- attr(df, "case")
     attr(df, "case") <- NULL
-    # A blank field means no floor. Otherwise, 2.9 was truncated to 2 and 40
+    # A blank field means as uploaded. Otherwise, 2.9 was truncated to 2 and 40
     # tested every value at 40 decimal places. `numericInput` bounds don't
     # stop typed values.
     for (key in if (input$name_test == "GRIM") "x" else c("x", "sd")) {
@@ -932,7 +932,7 @@ server <- function(input, output, session) {
         !isTruthy(value) ||
           (value >= 0 && value <= max_digits && is_whole_number(value)),
         sprintf(
-          "ERROR: \"Restore decimal zeros (%s)\" must be a whole number from 0 to %d.",
+          "ERROR: \"Reported decimal places (%s)\" must be a whole number from 0 to %d.",
           if (key == "x") "mean" else "SD",
           max_digits
         )
@@ -981,31 +981,70 @@ server <- function(input, output, session) {
 
   # Lost trailing zeros can't be detected, only suspected: a column whose
   # values show different numbers of decimal places. Excel drops such zeros,
-  # and a lost zero only ever clears inconsistencies.
+  # and a lost zero only ever clears inconsistencies. It also adds zeros if a
+  # column is formatted that way, and those flag correct values.
   output$precision_note <- renderUI({
     ti <- test_input()
     notes <- lapply(c("x", "sd"), function(key) {
       digits <- ti[[paste0("digits_", key)]]
-      if (length(unique(digits)) < 2L) {
+      if (length(digits) == 0L) {
         return(NULL)
       }
-      tags$p(
-        class = "text-warning-emphasis",
+      col <- chosen_cols()[[key]]
+      setting <- sprintf(
+        "\"Reported decimal places (%s)\"",
+        if (key == "x") "mean" else "SD"
+      )
+      declared <- input[[paste0("digits_", key)]]
+      without_padding <- digits_without_padding(testable_data()[[key]])
+
+      note <- if (isTRUE(declared > 0)) {
+        if (any(digits > declared)) {
+          sprintf(
+            "%d value(s) in the \"%s\" column have more decimal places than
+            the %d set as %s. They are tested at their own precision. Check
+            the source.",
+            sum(digits > declared),
+            col,
+            as.integer(declared),
+            setting
+          )
+        }
+      } else if (length(unique(digits)) > 1L) {
         sprintf(
-          "\u26a0 Values in the \"%s\" column show between %d and %d decimal
+          "Values in the \"%s\" column show between %d and %d decimal
           places, and each is tested at its own precision. Check the source:
           if it reported them all with %d, trailing zeros were lost (e.g., by
-          Excel), so set \"Restore decimal zeros (%s)\" in the sidebar to %d.
+          Excel), so set %s in the sidebar to %d.
           If it really mixed precisions, leave the setting alone: padding
           values reported with fewer decimals creates false inconsistencies.",
-          chosen_cols()[[key]],
+          col,
           min(digits),
           max(digits),
           max(digits),
-          if (key == "x") "mean" else "SD",
+          setting,
           max(digits)
         )
-      )
+      } else if (!is.null(without_padding)) {
+        sprintf(
+          "Most values in the \"%s\" column end in zero at %d decimal
+          place(s). Check the source: if it reported fewer, the zeros were
+          added (e.g., by Excel) and create false inconsistencies, so %s.
+          If it really reported %d, leave the setting alone: fewer would clear
+          real inconsistencies.",
+          col,
+          digits[1L],
+          if (without_padding > 0L) {
+            sprintf("set %s in the sidebar to %d", setting, without_padding)
+          } else {
+            "remove them in your file"
+          },
+          digits[1L]
+        )
+      }
+      if (!is.null(note)) {
+        tags$p(class = "text-warning-emphasis", paste("\u26a0", note))
+      }
     })
     htmltools::tagList(notes)
   })
