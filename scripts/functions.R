@@ -427,7 +427,8 @@ plain_numbers <- function(values, mark) {
 ambiguous_message <- function(values) {
   example <- values[1L]
   decimal <- as.numeric(str_replace(example, ",", "."))
-  thousands <- as.numeric(str_remove(example, "[.,]"))
+  # As text: 100000 would print as 1e+05.
+  thousands <- str_remove(example, "[.,]")
   has_point <- str_detect(example, fixed("."))
   paste0(
     "ERROR: These numbers can be read in two ways: ",

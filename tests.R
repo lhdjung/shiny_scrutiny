@@ -123,6 +123,11 @@ check("only ambiguous numbers depend on the decimal mark", {
     identical(plain_numbers(c("1,200", "-1.200"), ","), c("1.200", "-1200"))
 })
 
+check(
+  "large numbers are spelled out in the question",
+  str_detect(ambiguous_message("100,000"), "is 100000\\. With .* it is 100\\.")
+)
+
 # GRIMMER can't fail an ordinary SD at n = 5000, but still an impossible one.
 large <- grimmer_map(
   tibble(
