@@ -555,6 +555,10 @@ testServer(shinyAppFile("app.R"), {
       error = conditionMessage
     )
   }
+  check("a word in the column doesn't make 1,200 a bad sample size", {
+    msg <- read_as(c("x,n", "4.10,\"1,200\"", "5.30,n.r."), "Detect")
+    str_detect(msg, "Found: \"n.r.\"$")
+  })
   # Duplicate analysis typed the means again, and read 123 there.
   check("a list among the means is no duplicate of 123", {
     str_detect(

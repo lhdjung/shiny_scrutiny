@@ -627,7 +627,10 @@ server <- function(input, output, session) {
       plain <- out
       plain[] <- lapply(out, plain_numbers, mark = mark)
       cols_precise <- intersect(c("x", "sd"), names(out))
-      out[cols_precise] <- plain[cols_precise]
+      # Also if a word among them keeps the whole column text: the numbers next to
+      # it are fine.
+      cols_plain <- union(cols_precise, cols_key)
+      out[cols_plain] <- plain[cols_plain]
       cols_other <- setdiff(names(out), cols_precise)
       if (length(cols_other) > 0L) {
         typed <- suppressMessages(type_convert(
