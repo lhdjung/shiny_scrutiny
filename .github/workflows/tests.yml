@@ -1,9 +1,16 @@
+# Also runs weekly against the current CRAN packages, so that a breaking update is
+# noticed before the next deployment. GitHub stops the weekly run after 60 days
+# without activity in the repository. To turn it back on, open this workflow in the
+# Actions tab and enable it.
 name: tests
 
 on:
   push:
     branches: master
   pull_request:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
