@@ -630,11 +630,9 @@ server <- function(input, output, session) {
       out[cols_precise] <- plain[cols_precise]
       cols_other <- setdiff(names(out), cols_precise)
       if (length(cols_other) > 0L) {
-        # No commas are left in numbers. By default, readr would drop those in
-        # "1,2,3" and read 123.
         typed <- suppressMessages(type_convert(
           plain[cols_other],
-          locale = locale(grouping_mark = "'")
+          locale = locale_plain
         ))
         # Text, such as notes, stays as uploaded.
         typed <- select(typed, !where(is.character))
@@ -1217,7 +1215,7 @@ server <- function(input, output, session) {
   duplicate_data <- reactive({
     df <- user_data()
     cols <- intersect(c("x", "sd"), names(df))
-    df[cols] <- suppressMessages(type_convert(df[cols]))
+    df[cols] <- suppressMessages(type_convert(df[cols], locale = locale_plain))
     df
   })
 

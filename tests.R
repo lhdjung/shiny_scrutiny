@@ -543,6 +543,20 @@ testServer(shinyAppFile("app.R"), {
   check("...nor do keys that aren't chosen", {
     read_as(c("x,sd,n", "45,\"1,200\",25"), "Detect", sd = "") == "45 25"
   })
+  dup_msg <- function(...) {
+    read_as(...)
+    tryCatch(
+      paste(duplicate_count_df()$value, collapse = " "),
+      error = conditionMessage
+    )
+  }
+  # Duplicate analysis typed the means again, and read 123 there.
+  check("a list among the means is no duplicate of 123", {
+    str_detect(
+      dup_msg(c("x,n,other", "\"1,2,3\",25,123"), "Detect"),
+      fixed("1,2,3")
+    )
+  })
   # readr dropped the commas and read 123.
   check("1,2,3 is not a sample size", {
     str_detect(read_as(c("x,n", "4.10,\"1,2,3\""), "Detect"), "positive whole")

@@ -368,6 +368,10 @@ is_whole_number <- function(x, tolerance = .Machine$double.eps^0.5) {
   abs(x - round(x)) < tolerance
 }
 
+# For type_convert() after plain_numbers(), which leaves no commas in numbers. By
+# default, readr would drop those in "1,2,3" and read 123.
+locale_plain <- readr::locale(grouping_mark = "'")
+
 # A single comma or point before exactly three digits: "1,200" may be 1200 or 1.2.
 # "0,812" can only be a decimal.
 is_ambiguous <- function(values, marks = ".,") {
