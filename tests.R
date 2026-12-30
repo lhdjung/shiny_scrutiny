@@ -1106,6 +1106,30 @@ testServer(shinyAppFile("app.R"), {
       df$scrutiny_app_version == app_version
   })
 
+  # GRIM and DEBIT have no `reason`, and dropped an uploaded one.
+  own_reason <- csv(c("x,sd,n,reason", "0.41,0.49,25,typo?"))
+  reasons <- function(path, name_test) {
+    do.call(
+      session$setInputs,
+      modifyList(base, list(input_df = upload(path), name_test = name_test))
+    )
+    df <- read.csv(output$download_consistency_test)
+    unlist(df[startsWith(names(df), "reason")])
+  }
+  check("an uploaded reason column survives the download", {
+    reasons(own_reason, "GRIM") == "typo?" &&
+      reasons(own_reason, "DEBIT") == "typo?" &&
+      identical(
+        reasons(own_reason, "GRIMMER"),
+        c(reason = "GRIM inconsistent", reason_1 = "typo?")
+      )
+  })
+  old_reason <- csv(c("x,sd,n,consistency,reason", "0.41,0.49,25,TRUE,Passed all"))
+  check(
+    "...unless it explains an earlier verdict",
+    is.null(reasons(old_reason, "GRIM"))
+  )
+
   # Case numbers are rows of the upload, also after rows were excluded.
   gaps <- csv(c("label,x,n", "a,,25", "b,5.30,40", "c,,10", "d,4.10,25"))
   do.call(session$setInputs, modifyList(base, list(input_df = upload(gaps))))

@@ -819,6 +819,12 @@ server <- function(input, output, session) {
         df[[items_col_name]] <- NULL
       }
     }
+    # These can't be recomputed: they are the user's own. Set aside, because
+    # scrutiny adds columns of the same names, until rename_after_testing(). But
+    # next to a `consistency` column, `reason` explains an earlier verdict.
+    is_own <- names(df) == "data_type" |
+      (names(df) == "reason" & !"consistency" %in% names(df))
+    names(df)[is_own] <- paste0(".", names(df)[is_own])
     # Columns that scrutiny adds itself make the mappers error, as in the
     # app's own downloads. The test recomputes them anyway.
     df <- select(
@@ -832,9 +838,6 @@ server <- function(input, output, session) {
         "items_averaged"
       ))
     )
-    # This one can't be recomputed: it is the user's own. Set aside, because
-    # scrutiny adds one, until rename_after_testing().
-    names(df)[names(df) == "data_type"] <- ".data_type"
     if (!is.null(items)) {
       df$items_averaged <- as.integer(round(items))
     }
