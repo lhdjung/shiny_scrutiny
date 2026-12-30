@@ -1,8 +1,9 @@
 # General helpers ---------------------------------------------------------
 
-# Shown in the title and recorded in downloads. Raise it with every change that
-# can alter a verdict.
-app_version <- "0.5.1"
+# Shown in the title and recorded in downloads. The last deployed version plus
+# .9000 while in development. Only a deployment gets a new number; until then,
+# changes go into one "in development" entry in NEWS.md.
+app_version <- "0.3.0.9000"
 
 # Consistency testing -----------------------------------------------------
 
