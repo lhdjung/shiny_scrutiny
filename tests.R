@@ -91,45 +91,92 @@ check(
   near$n > 28.9 && identical(near$p, 1e-9)
 )
 
-# Which decimal mark do the numbers show?
-mark_of <- function(...) detect_decimal_mark(tibble(a = c(...)))
-check("4,10 shows a decimal comma", mark_of("4,10", "7") == ",")
-check("0,123 does, too", mark_of("0,123") == ",")
-check("so does 1.234,5", mark_of("1.234,5") == ",")
-check("4.10 and 1,234,567 show a point", {
-  mark_of("4.10") == "." && mark_of("1,234,567") == "."
+# Only strings that can't be misread are numbers before the user has chosen a
+# decimal mark. All others are unclear if any choice makes them a number.
+plain <- c("25", "4.10", "0.812", ".05", "-3.5", "1234.567", "2.5e-16", "0")
+unclear <- c(
+  "1,200",
+  "1.200",
+  "-1.200",
+  "4,10",
+  "0,812",
+  "1,234,567",
+  "1.234,5"
+)
+text <- c(
+  "1,2,3",
+  "1,20,300",
+  "5'11",
+  "1'200",
+  "1 200",
+  "1\u00a0200",
+  "\u22124.1",
+  "\u0663",
+  "45%",
+  "<.001",
+  "4.10*",
+  "001",
+  "5.",
+  "0x1A",
+  "Inf",
+  "TRUE",
+  "10:30",
+  "2026-12-30",
+  "1234567890123456",
+  "n.r."
+)
+check("standard numbers are read as they are", {
+  identical(read_numbers(plain, "ask"), plain) && !any(is_unclear(plain))
 })
-check("1,200 and 1.200 show nothing", is.na(mark_of("1,200", "1.200", "7")))
-check("nor do contradictions", is.na(mark_of("4.10", "3,4")))
-check(
-  "4.120 shows a point where commas separate the columns",
-  detect_decimal_mark(tibble(a = "4.120"), ",") == "."
-)
-check("only ambiguous numbers depend on the decimal mark", {
-  clear <- c(
-    "4,10",
-    "4.10",
-    "0,812",
-    "1.234,50",
-    "1,234,567",
-    "a,b",
-    "1,2,3",
-    NA
-  )
-  plain <- c("4.10", "4.10", "0.812", "1234.50", "1234567", "a,b", "1,2,3", NA)
-  identical(plain_numbers(clear, "."), plain) &&
-    identical(plain_numbers(clear, ","), plain) &&
-    identical(plain_numbers(c("1,200", "-1.200"), "."), c("1200", "-1.200")) &&
-    identical(plain_numbers(c("1,200", "-1.200"), ","), c("1.200", "-1200"))
+check("strings with two readings, or a comma, are left to the user", {
+  all(is.na(read_numbers(unclear, "ask"))) && all(is_unclear(unclear))
 })
-check(
-  "without a decimal mark, they stay as they are",
-  identical(plain_numbers(c("1,200", "4,10"), NA), c("1,200", "4.10"))
-)
-check(
-  "large numbers are spelled out in the question",
-  str_detect(ambiguous_message("100,000"), "is 100000\\. With .* it is 100\\.")
-)
+check("anything else is text, whatever the mark", {
+  !any(is_unclear(text)) &&
+    all(is.na(c(
+      read_numbers(text, "ask"),
+      read_numbers(text, "."),
+      read_numbers(text, ",")
+    )))
+})
+check("missing values are neither", {
+  is.na(read_numbers(NA_character_, "ask")) && !is_unclear(NA_character_)
+})
+check("a chosen mark reads only what is written that way", {
+  identical(
+    read_numbers(unclear, "."),
+    c("1200", "1.200", "-1.200", NA, NA, "1234567", NA)
+  ) &&
+    identical(
+      read_numbers(unclear, ","),
+      c("1.200", "1200", "-1200", "4.10", "0.812", NA, "1234.5")
+    ) &&
+    is.na(read_numbers("4.10", ","))
+})
+check("strings that don't fit the chosen mark are found", {
+  d <- tibble(a = c("4.10", "4,10", "a"), b = c("1,2,3", "7", NA))
+  misfits <- \(mark) find_misfits(d, lapply(d, read_numbers, mark), mark)
+  identical(misfits("."), "4,10") &&
+    identical(misfits(","), "4.10") &&
+    identical(find_unclear(d, "ask"), "4,10") &&
+    length(c(misfits("ask"), find_unclear(d, "."))) == 0L
+})
+check("the question says what each choice means", {
+  str_detect(unclear_message("100,000"), "is 100000\\. With .* it is 100\\.") &&
+    str_detect(
+      unclear_message("4,10"),
+      "is not a number\\. With .* it is 4\\.1\\."
+    )
+})
+# Compared with scrutiny's own spelling of numbers
+check("a number is spelled the same way next to text and next to numbers", {
+  written <- c("5.30", "100000", "1e5", "0.00001", "1234567.25", "0.10", "7")
+  numeric <- duplicate_count(tibble(a = as.numeric(written)))
+  spelled <- duplicate_count(tibble(
+    a = spell_alike(written, read_numbers(written, "ask"))
+  ))
+  setequal(numeric$value, spelled$value) && nrow(spelled) == 6L
+})
 
 # GRIMMER can't fail an ordinary SD at n = 5000, but still an impossible one.
 large <- grimmer_map(
@@ -299,7 +346,7 @@ base <- list(
   sd = "sd",
   n = "n",
   items_col = "",
-  decimal_mark = "Detect",
+  decimal_mark = "ask",
   digits_x = 0,
   digits_sd = 0,
   name_test = "GRIM",
@@ -311,6 +358,10 @@ base <- list(
 )
 
 testServer(shinyAppFile("app.R"), {
+  # The table says so. It was there twice.
+  do.call(session$setInputs, base)
+  check("before an upload, there is no note", is.null(output$decimal_mark_note))
+
   # Readable before any file is loaded: the old reactiveVal was only set as a
   # side effect of `user_data()`, so this read FALSE until data happened to
   # load.
@@ -416,7 +467,10 @@ testServer(shinyAppFile("app.R"), {
 
   # European format: semicolons and comma decimal marks.
   euro <- csv(c("x;sd;n", "4,10;1,20;25", "5,30;0,50;40"))
-  do.call(session$setInputs, modifyList(base, list(input_df = upload(euro))))
+  do.call(
+    session$setInputs,
+    modifyList(base, list(input_df = upload(euro), decimal_mark = ","))
+  )
   check(
     "European decimal marks are normalised",
     identical(user_data()$x, c("4.10", "5.30"))
@@ -456,7 +510,10 @@ testServer(shinyAppFile("app.R"), {
 
   # A European file with only two columns has one ";" and no ",".
   euro2 <- csv(c("x;n", "4,10;25", "5,30;40"))
-  do.call(session$setInputs, modifyList(base, list(input_df = upload(euro2))))
+  do.call(
+    session$setInputs,
+    modifyList(base, list(input_df = upload(euro2), decimal_mark = ","))
+  )
   check(
     "two-column European file is detected",
     identical(user_data()$x, c("4.10", "5.30"))
@@ -471,14 +528,17 @@ testServer(shinyAppFile("app.R"), {
   )
   # ...but a European sample size may group thousands with ".".
   euro_n <- csv(c("x;n", "4,10;1.200", "5,30;40"))
-  do.call(session$setInputs, modifyList(base, list(input_df = upload(euro_n))))
+  do.call(
+    session$setInputs,
+    modifyList(base, list(input_df = upload(euro_n), decimal_mark = ","))
+  )
   check(
     "European n keeps its thousands",
     identical(user_data()$n, c(1200L, 40L))
   )
 
-  # Numbers that can be read in two ways are never guessed: 1,000 was read as 1
-  # in some files and as 1000 in others. The user has to choose.
+  # Unclear numbers are never guessed: 1,000 was read as 1 in some files and as
+  # 1000 in others. The user has to choose, whatever the rest of the file shows.
   read_as <- function(lines, mark, ..., ext = ".csv") {
     do.call(
       session$setInputs,
@@ -493,66 +553,74 @@ testServer(shinyAppFile("app.R"), {
     )
   }
   asks <- function(lines, value, ...) {
-    msg <- read_as(lines, "Detect", ...)
-    str_detect(msg, "can be read in two ways") &&
+    msg <- read_as(lines, "ask", ...)
+    str_detect(msg, "unclear which numbers") &&
       str_detect(msg, fixed(paste0("\"", value, "\"")))
   }
+  note <- function() output$decimal_mark_note$html
   whole <- c("x,n,refs", "45,\"1,000\",\"3,12\"", "46,\"2,000\",4")
-  check("n = 1,000 next to whole means is asked about", asks(whole, "1,000"))
+  check("n = 1,000 is asked about", asks(whole, "1,000"))
   check("...next to the setting, above the values as uploaded", {
-    str_detect(output$decimal_mark_note$html, "can be read in two ways") &&
+    str_detect(note(), "unclear which numbers") &&
       !inherits(tryCatch(output$uploaded_data, error = identity), "error") &&
-      identical(named_data()$n, c("1,000", "2,000"))
+      identical(user_data()$n, c("1,000", "2,000"))
   })
-  check("a point makes it 1000", read_as(whole, "Point") == "45 1000 / 46 2000")
-  check("a comma makes it 1", read_as(whole, "Comma") == "45 1 / 46 2")
-  semi_x <- c("x;n", "1,200;25")
-  check("a mean of 1,200 is asked about", asks(semi_x, "1,200"))
-  check("a comma makes it 1.200", read_as(semi_x, "Comma") == "1.200 25")
-  check("a point makes it 1200", read_as(semi_x, "Point") == "1200 25")
-  # Means that show the decimal mark settle everything but a sample size that
-  # looks like a decimal.
-  check("n = 1.000 next to 4.10 is asked about", {
+  check("a point makes it 1000", read_as(whole, ".") == "45 1000 / 46 2000")
+  # It was read as 3.12, and so a duplicate of any real 3.12.
+  check("...and leaves 3,12 as text, and says so", {
+    identical(user_data()$refs, c("3,12", "4")) &&
+      "3,12" %in% duplicate_count_df()$value &&
+      str_detect(note(), "left as text: \"3,12\"")
+  })
+  check("a comma makes it 1", read_as(whole, ",") == "45 1 / 46 2")
+  check("means of 1,200 and 4,10 are asked about", {
+    asks(c("x;n", "1,200;25"), "1,200") && asks(c("x;n", "4,10;25"), "4,10")
+  })
+  check("a comma makes 1,200 a 1.200", {
+    read_as(c("x;n", "1,200;25"), ",") == "1.200 25"
+  })
+  check("a point makes it 1200", {
+    read_as(c("x;n", "1,200;25"), ".") == "1200 25"
+  })
+  check("neither other values nor the separator settle it", {
     asks(c("x,n", "4.10,1.000"), "1.000") &&
-      asks(c("x;n", "4.10;1.000"), "1.000")
+      asks(c("x;n", "4.10;1.000"), "1.000") &&
+      asks(c("x,n", "4.10,\"1,000\""), "1,000") &&
+      asks(c("x,n", "4.120,25"), "4.120") &&
+      asks(c("x\tn", "4.120\t25"), "4.120", ext = ".tsv")
   })
-  check("...and the message says what it would be", {
-    str_detect(
-      read_as(c("x;n", "4.10;1.000"), "Detect"),
-      "point, \"1.000\" is 1. With a decimal comma, it is 1000."
-    )
+  check("...but the user does", {
+    read_as(c("x,n", "4.120,25", "4.1,\"1,000\""), ".") == "4.120 25 / 4.1 1000"
   })
-  check(
-    "a chosen comma doesn't change 4.10",
-    read_as(c("x;n", "4.10;1.000"), "Comma") == "4.10 1000"
-  )
+  # Before 0.4.3, this was an error, too. Then, it was tested as 3.12.
+  check("a mean that doesn't fit the chosen mark is refused", {
+    msg <- read_as(c("x,n", "\"3,12\",25", "4.10,40"), ".")
+    str_detect(msg, "with a decimal point\\. Found: \"3,12\"$")
+  })
+  check("...also with a decimal comma", {
+    msg <- read_as(c("x;n", "4.10;25", "5,30;40"), ",")
+    str_detect(msg, "with a decimal comma\\. Found: \"4.10\"$")
+  })
   check(
     "items are asked about, too",
     asks(c("x,n,k", "4.10,25,1.000"), "1.000", items_col = "k")
   )
-  check(
-    "n = 1,000 next to 4.10 is clear",
-    read_as(c("x,n", "4.10,\"1,000\""), "Detect") == "4.10 1000"
-  )
-  check(
-    "1,200 next to 4,10 is clear",
-    read_as(c("x;n", "4,10;25", "1,200;40"), "Detect") == "4.10 25 / 1.200 40"
-  )
-  check(
-    "means of 4.120 are clear where commas separate the columns",
-    read_as(c("x,n", "4.120,25"), "Detect") == "4.120 25"
-  )
-  check(
-    "...but not in a TSV",
-    asks(c("x\tn", "4.120\t25"), "4.120", ext = ".tsv")
-  )
-  check(
-    "columns that aren't tested never ask",
-    read_as(c("x,n,other", "45,25,\"1,200\""), "Detect") == "45 25"
-  )
-  check("...nor do keys that aren't chosen", {
-    read_as(c("x,sd,n", "45,\"1,200\",25"), "Detect", sd = "") == "45 25"
+  # They stopped the test of percentages, which ignore them.
+  check("...but only if the test uses them", {
+    lines <- c("x,sd,n,k", "0.41,0.49,25,\"1,000\"")
+    pct <- read_as(lines, "ask", items_col = "k", mean_percent = "Percentage")
+    debit <- read_as(lines, "ask", items_col = "k", name_test = "DEBIT")
+    pct == "0.41 25" && debit == "0.41 25"
   })
+  check("nor does GRIM ask about SDs", {
+    lines <- c("x,sd,n", "45,\"1,200\",25")
+    read_as(lines, "ask") == "45 25" &&
+      asks(lines, "1,200", name_test = "DEBIT")
+  })
+  check(
+    "columns that aren't tested don't stop a test",
+    read_as(c("x,n,other", "45,25,\"1,200\""), "ask") == "45 25"
+  )
   # Duplicate analysis compares all columns, so it asks about the others, too.
   dup_msg <- function(...) {
     read_as(...)
@@ -562,54 +630,61 @@ testServer(shinyAppFile("app.R"), {
     )
   }
   other <- c("x,n,other", "45,25,\"1,200\"", "46,1200,7")
-  check("...but duplicate analysis does", {
-    str_detect(dup_msg(other, "Detect"), "can be read in two ways") &&
+  check("...but duplicate analysis asks", {
+    str_detect(dup_msg(other, "ask"), "unclear which numbers") &&
       identical(user_data()$other[1], "1,200")
   })
   check("a point makes 1,200 a duplicate of 1200", {
-    dup_msg(other, "Point") == "1200 45 46 25 7"
+    dup_msg(other, ".")
+    counts <- duplicate_count_df()
+    identical(counts$value[counts$frequency > 1L], "1200")
   })
-  check("a comma doesn't", str_detect(dup_msg(other, "Comma"), "\\b1\\.2\\b"))
-  # A 3,12 among references says nothing about the other columns.
-  check("an unrelated column doesn't settle it", {
-    str_detect(
-      dup_msg(
-        c("x,n,other,refs", "45,25,\"1,200\",\"3,12\"", "46,40,7,4"),
-        "Detect"
-      ),
-      "can be read in two ways"
+  check("a comma doesn't", str_detect(dup_msg(other, ","), "\\b1\\.2\\b"))
+  # One word kept the whole column text, where 5.30 and 1,200 matched nothing.
+  check("a word in a column doesn't hide its duplicates", {
+    lines <- c("x,n,other", "5.30,1200,5.30", "4.10,40,\"1,200\"", "7,9,n.r.")
+    asked <- str_detect(dup_msg(lines, "ask"), "unclear which numbers")
+    dup_msg(lines, ".")
+    counts <- duplicate_count_df()
+    asked &&
+      identical(sort(counts$value[counts$frequency == 2L]), c("1200", "5.3")) &&
+      "n.r." %in% counts$value
+  })
+  check("a sentence with a number in it raises no question", {
+    lines <- c("x,n,note", "45,25,\"1,200 people\"")
+    str_detect(dup_msg(lines, "ask"), "1,200 people") && !nzchar(note())
+  })
+  # 5'11 was read as 511, and 1,2,3 as 123.
+  check("heights and lists are no numbers", {
+    lines <- c("x,n,height,items", "4.10,511,5'11,\"1,2,3\"", "5.30,123,6'2,4")
+    {
+      read_as(lines, "ask")
+      all(duplicate_count_df()$frequency == 1L)
+    } &&
+      identical(user_data()$height, c("5'11", "6'2"))
+  })
+  check("dates, times, and IDs stay as uploaded", {
+    read_as(c("x,n,day,time,id,ok", "4.10,25,2026-12-30,10:30,007,T"), "ask")
+    identical(
+      unlist(user_data()[3:6], use.names = FALSE),
+      c("2026-12-30", "10:30", "007", "T")
     )
-  })
-  check("text columns don't raise the question", {
-    dup_msg(c("x,n,note", "45,25,\"1,200\"", "46,40,see p. 4"), "Detect") |>
-      str_detect(fixed("1,200"))
-  })
-  check("the upload page says how a settled number was read", {
-    read_as(c("x,n", "4.10,\"1,000\""), "Detect")
-    html <- output$decimal_mark_note$html
-    str_detect(html, "decimal point") && str_detect(html, "is 1000\\.")
-  })
-  check("...but not if there is no question", {
-    read_as(c("x,n", "4.120,25"), "Detect")
-    !nzchar(output$decimal_mark_note$html)
   })
   check("a word in the column doesn't make 1,200 a bad sample size", {
-    msg <- read_as(c("x,n", "4.10,\"1,200\"", "5.30,n.r."), "Detect")
+    msg <- read_as(c("x,n", "4.10,\"1,200\"", "5.30,n.r."), ".")
     str_detect(msg, "Found: \"n.r.\"$")
   })
-  # Duplicate analysis typed the means again, and read 123 there.
-  check("a list among the means is no duplicate of 123", {
-    str_detect(
-      dup_msg(c("x,n,other", "\"1,2,3\",25,123"), "Detect"),
-      fixed("1,2,3")
-    )
-  })
-  # readr dropped the commas and read 123.
   check("1,2,3 is not a sample size", {
-    str_detect(read_as(c("x,n", "4.10,\"1,2,3\""), "Detect"), "positive whole")
+    msg <- read_as(c("x,n", "4.10,\"1,2,3\""), "ask")
+    str_detect(msg, "numbers only\\. Found: \"1,2,3\"$")
   })
-  read_as(c("x,n,note", "4.10,25,\"3,12\"", "5.30,40,see p. 4"), "Detect")
-  check("text stays as uploaded", identical(user_data()$note[1], "3,12"))
+  check("a word in an excluded row stops nothing", {
+    read_as(c("x;n", "4,10;25", "n.r.;"), ",") == "4.10 25"
+  })
+  check("the upload page has nothing to say about clear numbers", {
+    read_as(c("x,n", "4.10,25"), "ask")
+    !nzchar(note())
+  })
 
   # Items only apply where the sidebar shows them. A value left in the hidden
   # field must not inflate `n` for percentages.
@@ -816,7 +891,14 @@ testServer(shinyAppFile("app.R"), {
   sd_zeros <- csv(c("x,sd,n", "5.19,1.234,21", "3.43,1.23,28", "2.71,2.345,21"))
   do.call(
     session$setInputs,
-    modifyList(base, list(input_df = upload(sd_zeros), name_test = "GRIMMER"))
+    modifyList(
+      base,
+      list(
+        input_df = upload(sd_zeros),
+        name_test = "GRIMMER",
+        decimal_mark = "."
+      )
+    )
   )
   check(
     "the SD note names the SD setting",
@@ -854,15 +936,14 @@ testServer(shinyAppFile("app.R"), {
     "the upload itself keeps the zeros",
     identical(user_data()$x[1], "5.30")
   )
-  # The other column stayed text if the file was wrongly taken to be European:
-  # due to its semicolons, or to one comma where all points could be thousands.
+  # The other column stayed text if the file was wrongly taken to be European.
   for (lines in list(
     semicolon = c("x;n;other", "4.10;25;4.10", "5.30;40;5.30"),
     comma = c("x,n,other,refs", "4.120,25,4.120,\"2,45\"", "3.455,40,3.455,7")
   )) {
     do.call(
       session$setInputs,
-      modifyList(base, list(input_df = upload(csv(lines))))
+      modifyList(base, list(input_df = upload(csv(lines)), decimal_mark = "."))
     )
     pairs <- duplicate_count_colpair_df()
     check(
@@ -1020,7 +1101,10 @@ testServer(shinyAppFile("app.R"), {
     latin1,
     useBytes = TRUE
   )
-  do.call(session$setInputs, modifyList(base, list(input_df = upload(latin1))))
+  do.call(
+    session$setInputs,
+    modifyList(base, list(input_df = upload(latin1), decimal_mark = ","))
+  )
   check(
     "a Latin-1 file is read",
     identical(names(user_data())[1], "Gr\u00f6\u00dfe") &&
@@ -1032,7 +1116,7 @@ testServer(shinyAppFile("app.R"), {
   tsv_euro <- csv(c("x\tn\tother", "4,10\t25\t4,10", "5,30\t40\t5,3"), ".tsv")
   do.call(
     session$setInputs,
-    modifyList(base, list(input_df = upload(tsv_euro)))
+    modifyList(base, list(input_df = upload(tsv_euro), decimal_mark = ","))
   )
   check(
     "a TSV with decimal commas is read as such",
@@ -1041,7 +1125,10 @@ testServer(shinyAppFile("app.R"), {
   )
 
   quoted <- csv(c("x;n;\"note, a, b\"", "4,10;25;q"))
-  do.call(session$setInputs, modifyList(base, list(input_df = upload(quoted))))
+  do.call(
+    session$setInputs,
+    modifyList(base, list(input_df = upload(quoted), decimal_mark = ","))
+  )
   check(
     "commas in a quoted column name are not delimiters",
     identical(names(user_data()), c("x", "n", "note, a, b"))
@@ -1062,29 +1149,31 @@ testServer(shinyAppFile("app.R"), {
     testable_data()$n == 29 && tested_df()$consistency
   )
 
-  # With decimal commas, 25.0 stayed text. It was a raw error.
-  n_text <- csv(c("x;sd;n", "4,10;1,20;25.0", "5,30;0,80;40.0"))
-  do.call(session$setInputs, modifyList(base, list(input_df = upload(n_text))))
-  check(
-    "n as 25.0 in a semicolon file is tested",
-    identical(testable_data()$n, c(25L, 40L)) &&
-      identical(tested_df()$consistency, c(FALSE, TRUE))
-  )
-
-  items_text <- csv(c("x;n;k", "4,10;25;4.0", "5,30;40;2.0"))
+  # It was a raw error, and later read as 25, although it has no decimal comma.
+  n_text <- csv(c("x;sd;n;k", "4,10;1,20;25.0;4", "5,30;0,80;40;2.0"))
   do.call(
     session$setInputs,
-    modifyList(base, list(input_df = upload(items_text), items_col = "k"))
+    modifyList(base, list(input_df = upload(n_text), decimal_mark = ","))
   )
   check(
-    "so are items as 4.0",
-    identical(testable_data()$items_averaged, c(4L, 2L))
+    "n as 25.0 next to decimal commas is refused",
+    str_detect(fail_msg(testable_data()), "decimal comma\\. Found: \"25.0\"$")
+  )
+  n_point <- csv(c("x;n;k", "4.10;25.0;4.0", "5.30;40;2"))
+  do.call(
+    session$setInputs,
+    modifyList(base, list(input_df = upload(n_point), items_col = "k"))
+  )
+  check(
+    "next to decimal points, 25.0 and 4.0 are counts",
+    identical(testable_data()$n, c(25L, 40L)) &&
+      identical(testable_data()$items_averaged, c(4L, 2L))
   )
   words <- csv(c("x,n,k", "4.10,25,four", "5.30,40,2"))
   do.call(session$setInputs, list(input_df = upload(words)))
   check(
     "items in words are still refused",
-    str_detect(fail_msg(testable_data()), "must be a numeric column")
+    str_detect(fail_msg(testable_data()), "\"k\" column .* Found: \"four\"$")
   )
 
   # One column for two roles kept the previous results on screen, unexplained.
@@ -1185,7 +1274,10 @@ testServer(shinyAppFile("app.R"), {
         c(reason = "GRIM inconsistent", reason_1 = "typo?")
       )
   })
-  old_reason <- csv(c("x,sd,n,consistency,reason", "0.41,0.49,25,TRUE,Passed all"))
+  old_reason <- csv(c(
+    "x,sd,n,consistency,reason",
+    "0.41,0.49,25,TRUE,Passed all"
+  ))
   check(
     "...unless it explains an earlier verdict",
     is.null(reasons(old_reason, "GRIM"))
@@ -1233,6 +1325,30 @@ testServer(shinyAppFile("app.R"), {
     "a download can be uploaded and tested again",
     all(read.csv(output$download_consistency_test)$test_rounding == "up")
   )
+
+  # Columns from the first download piled up next to the new ones.
+  first <- c("case,x,sd,n", "a,4.10,1.20,25", "b,5.30,0.80,40")
+  for (name_test in c("GRIM", "GRIMMER")) {
+    do.call(
+      session$setInputs,
+      modifyList(
+        base,
+        list(input_df = upload(csv(first)), name_test = name_test)
+      )
+    )
+    once <- read.csv(output$download_consistency_test)
+    session$setInputs(
+      input_df = upload(output$download_consistency_test),
+      x = "mean"
+    )
+    twice_tested <- read.csv(output$download_consistency_test)
+    check(
+      paste("testing a", name_test, "download again adds no columns"),
+      setequal(names(once), names(twice_tested)) &&
+        identical(twice_tested$case_1, c("a", "b")) &&
+        identical(once[names(twice_tested)], twice_tested)
+    )
+  }
 
   # GRIMMER at a large sample size is no pass either.
   big_sd <- csv(c("x,sd,n", "4.21,1.23,5000", "4.10,1.20,25"))
@@ -1324,7 +1440,8 @@ testServer(shinyAppFile("app.R"), session = browser_session, {
   # The next file may lack the chosen columns, or have them again.
   session$setInputs(
     use_example_data_pigs5 = TRUE,
-    decimal_mark = "Comma",
+    decimal_mark = ",",
+    mean_percent = "Percentage",
     digits_x = 3,
     digits_sd = 2,
     items = 4
@@ -1337,7 +1454,9 @@ testServer(shinyAppFile("app.R"), session = browser_session, {
       identical(choices(), c(x = "x", sd = "sd", n = "n", items_col = "k")) &&
       identical(tested_df()$x, 4.5)
   )
-  check("...and forgets the decimal mark", input$decimal_mark == "Detect")
+  check("...and forgets the decimal mark", input$decimal_mark == "ask")
+  # A correct mean of 5.20 at n = 25 was flagged as a percentage.
+  check("...and that the means were percentages", input$mean_percent == "Mean")
   # Three restored zeros would flag a correct 4.1, and four items clear errors.
   check(
     "...as well as restored zeros and items per score",

@@ -73,12 +73,17 @@ ui <- page_navbar(
         selectInput(
           "decimal_mark",
           "Decimal mark:",
-          choices = c("Detect", "Point", "Comma")
+          choices = c(
+            "Ask if unclear" = "ask",
+            "Point, as in 1,234.5" = ".",
+            "Comma, as in 1.234,5" = ","
+          )
         ) |>
           tooltip(
-            "Only matters for numbers like \"1,200\" or \"1.200\", which can \
-            be read as 1.2 or as 1200. If the data don't show which one is \
-            right, \"Detect\" asks you to choose."
+            "The app never guesses which number is meant. \"1.200\" may be 1.2 \
+            or 1200, and \"4,10\" may be 4.1 or a list. If your data have \
+            such values, choose how to read them. Values that don't fit your \
+            choice are left as text."
           )
       )
     ),
@@ -515,7 +520,7 @@ server <- function(input, output, session) {
     )
     # Otherwise, the duplicate summaries fail on an empty table.
     validate(need(nrow(out) > 0L, "ERROR: The file has no data rows."))
-    list(df = out, delim = delim)
+    out
   })
 
   # The upload or, optionally, the example `pigs5` data:
@@ -524,19 +529,19 @@ server <- function(input, output, session) {
       return(uploaded())
     }
     # scrutiny 1.0.0 stores `pigs5` as numbers; its values were reported to two
-    # decimal places.
-    out <- mutate(
+    # decimal places. As text, like an upload.
+    mutate(
       pigs5,
-      across(c(x, sd), \(col) formatC(col, format = "f", digits = 2))
+      across(c(x, sd), \(col) formatC(col, format = "f", digits = 2)),
+      n = as.character(n)
     )
-    list(df = out)
   })
 
   # Offer the columns of the upload in the sidebar, preselecting "x" etc. Only a
   # new upload may do so: on `raw_data()`, the example data reset the choices.
   observe({
     # An unreadable file is reported where the data are shown.
-    cols <- tryCatch(names(uploaded()$df), error = \(e) NULL)
+    cols <- tryCatch(names(uploaded()), error = \(e) NULL)
     if (is.null(cols)) {
       return()
     }
@@ -553,7 +558,7 @@ server <- function(input, output, session) {
 
   # The data with the chosen columns renamed, but every value as uploaded:
   named_data <- reactive({
-    out <- raw_data()$df
+    out <- raw_data()
 
     # Without this, the second key would look like a leftover choice below, and
     # the results of the previous one would stay on screen.
@@ -595,109 +600,51 @@ server <- function(input, output, session) {
     out
   })
 
-  # The columns that the consistency tests read, by their new names:
-  cols_tested <- reactive({
-    chosen <- unlist(chosen_cols()[c("x", "sd", "n")])
-    intersect(
-      c(names(chosen)[nzchar(chosen)], chosen_cols()$items_col),
-      names(named_data())
-    )
+  # How the user says numbers are written. The example data has points.
+  decimal_mark <- reactive({
+    if (input$use_example_data_pigs5) "." else input$decimal_mark
   })
 
-  # How to read numbers like "1,200", which can be 1200 or 1.2. A wrong guess can
-  # flip a verdict or hide a duplicate, so the app makes none: unless the user
-  # chose the mark, it has to show in the tested columns or in the column itself.
-  # `marks` has the mark by column, or NA. `tested` and `other` are the numbers
-  # the user must decide about: the tests only need the former, but duplicate
-  # analysis compares all columns. `settled` are those that the data decided.
-  decimal_marks <- reactive({
-    # The example data has no such numbers.
-    if (input$use_example_data_pigs5) {
-      return(NULL)
-    }
-    df <- named_data()
-    delim <- uploaded()$delim
-    marks <- set_names(rep(NA_character_, ncol(df)), names(df))
-    if (input$decimal_mark != "Detect") {
-      marks[] <- c(Point = ".", Comma = ",")[[input$decimal_mark]]
-      return(list(marks = marks))
-    }
-    tested <- cols_tested()
-    unclear <- list()
-    settled <- list()
-    for (col in names(df)) {
-      values <- df[[col]][is_ambiguous(df[[col]])]
-      # Text stays as uploaded, so its numbers don't matter.
-      is_number <- col %in% tested || is_number_text(plain_numbers(df[[col]], "."))
-      if (length(values) == 0L || !is_number) {
-        next
-      }
-      mark <- detect_decimal_mark(df[union(tested, col)], delim)
-      marks[[col]] <- mark
-      if (is.na(mark)) {
-        unclear[[col]] <- values
-        next
-      }
-      # Even if the mark is known, a count like 1.000 may be either 1 or 1000.
-      if (col %in% setdiff(tested, c("x", "sd"))) {
-        unclear[[col]] <- values[is_ambiguous(values, mark)]
-      }
-      # A point can't group thousands where commas separate the columns.
-      if (delim == ",") {
-        values <- values[is_ambiguous(values, ",")]
-      }
-      settled[[mark]] <- c(settled[[mark]], values)
-    }
-    is_tested <- names(unclear) %in% tested
-    list(
-      marks = marks,
-      tested = unlist(unclear[is_tested], use.names = FALSE),
-      other = unlist(unclear[!is_tested], use.names = FALSE),
-      settled = settled
-    )
+  # The number in each cell, still as text for its trailing zeros. NA if it holds
+  # none, or if that is unclear.
+  numbers <- reactive({
+    lapply(named_data(), read_numbers, mark = decimal_mark())
   })
 
-  # Give each column its type. `x` and `sd` stay text, for their trailing zeros.
+  # What the user must decide about before all columns can be compared
+  unclear <- reactive(find_unclear(named_data(), decimal_mark()))
+
+  # Columns become numeric if they only hold numbers. Otherwise, they stay as
+  # uploaded. `x` and `sd` always stay text, for their trailing zeros.
   user_data <- reactive({
     out <- named_data()
-    if (!input$use_example_data_pigs5) {
-      if (length(decimal_marks()$tested) > 0L) {
-        validate(paste("ERROR:", ambiguous_message(decimal_marks()$tested)))
-      }
-      plain <- out
-      plain[] <- Map(plain_numbers, out, decimal_marks()$marks)
-      cols_precise <- intersect(c("x", "sd"), names(out))
-      # Also if a word among them keeps the whole column text: the numbers next to
-      # it are fine.
-      cols_plain <- union(cols_precise, cols_tested())
-      out[cols_plain] <- plain[cols_plain]
-      cols_other <- setdiff(names(out), cols_precise)
-      if (length(cols_other) > 0L) {
-        typed <- suppressMessages(type_convert(
-          plain[cols_other],
-          locale = locale_plain
-        ))
-        # Text, such as notes, stays as uploaded.
-        typed <- select(typed, !where(is.character))
-        out[names(typed)] <- typed
+    for (col in names(out)) {
+      number <- numbers()[[col]]
+      is_number <- !is.na(number)
+      if (col %in% c("x", "sd")) {
+        out[[col]][is_number] <- number[is_number]
+      } else if (all(is_number | is.na(out[[col]]))) {
+        out[[col]] <- as.numeric(number)
       }
     }
-
     format_after_upload(out)
   })
 
   # A new upload means the user wants to see it, not the example data, which
   # would otherwise keep silently taking precedence. Settings that describe the
   # last file say nothing about this one: zeros restored for the old means would
-  # flag correct new ones, and too many items clear real inconsistencies.
+  # flag correct new ones, as would taking them for percentages, and too many items
+  # clear real inconsistencies.
   observeEvent(input$input_df, {
     updateCheckboxInput(session, "use_example_data_pigs5", value = FALSE)
-    updateSelectInput(session, "decimal_mark", selected = "Detect")
+    updateSelectInput(session, "decimal_mark", selected = "ask")
+    updateSelectInput(session, "mean_percent", selected = "Mean")
     updateNumericInput(session, "digits_x", value = 0)
     updateNumericInput(session, "digits_sd", value = 0)
     updateNumericInput(session, "items", value = 1)
     was_set <- c(
-      "Decimal mark" = !identical(input$decimal_mark, "Detect"),
+      "Decimal mark" = !identical(input$decimal_mark, "ask"),
+      "Mean or percentage?" = !identical(input$mean_percent, "Mean"),
       "Restore decimal zeros (mean)" = isTRUE(input$digits_x != 0),
       "Restore decimal zeros (SD)" = isTRUE(input$digits_sd != 0),
       "Items averaged per score" = isTRUE(input$items != 1)
@@ -781,29 +728,24 @@ server <- function(input, output, session) {
     }
   })
 
-  # Display uploaded data. While the app asks for the decimal mark, show the
-  # values as uploaded, so that the user can tell.
-  output$uploaded_data <- DT::renderDT({
-    is_unclear <- length(decimal_marks()$tested) > 0L
-    long_table(if (is_unclear) named_data() else user_data(), rownames = TRUE)
-  })
+  # Display uploaded data:
+  output$uploaded_data <- DT::renderDT(long_table(user_data(), rownames = TRUE))
 
-  # Which numbers need a decimal mark, and how were the others read?
+  # Which values need a decimal mark, and which don't fit the chosen one?
   output$decimal_mark_note <- renderUI({
-    marks <- decimal_marks()
-    unclear <- c(marks$tested, marks$other)
-    htmltools::tagList(
-      if (length(unclear) > 0L) {
-        tags$p(
-          class = "text-warning-emphasis",
-          paste("\u26a0", ambiguous_message(unclear))
-        )
-      },
-      lapply(names(marks$settled), \(mark) {
-        values <- setdiff(marks$settled[[mark]], unclear)
-        if (length(values) > 0L) tags$p(settled_message(values, mark))
-      })
+    # If there is nothing to show, the table below says why.
+    df <- tryCatch(named_data(), error = \(e) NULL)
+    if (is.null(df)) {
+      return()
+    }
+    misfits <- find_misfits(df, numbers(), decimal_mark())
+    messages <- c(
+      if (length(unclear()) > 0L) unclear_message(unclear()),
+      if (length(misfits) > 0L) misfit_message(misfits, decimal_mark())
     )
+    htmltools::tagList(lapply(messages, \(message) {
+      tags$p(class = "text-warning-emphasis", paste("\u26a0", message))
+    }))
   })
 
   # Server: consistency testing -------------------------------------------
@@ -833,55 +775,89 @@ server <- function(input, output, session) {
       )
     ))
 
+    # Only an items column that this test uses may stop it.
+    items_col_name <- NULL
+    if (uses_items() && items_col_active()) {
+      items_col_name <- chosen_cols()$items_col
+      # First, because a key column was renamed and would not be found.
+      validate(need(
+        !items_col_name %in% unlist(chosen_cols()[c("x", "sd", "n")]),
+        paste0(
+          "ERROR: The \"",
+          items_col_name,
+          "\" column can't be the items column as well."
+        )
+      ))
+      validate(need(
+        items_col_name %in% names(df),
+        paste0(
+          "ERROR: Items column \"",
+          items_col_name,
+          "\" not found in the data."
+        )
+      ))
+    }
+
+    # Exclude incomplete rows. A missing item count would otherwise come back as
+    # "Undecidable".
+    cols_tested <- c(required_cols, items_col_name)
+    as_uploaded <- named_data()[cols_tested]
+    case <- which(complete.cases(as_uploaded))
+    validate(need(
+      length(case) > 0L,
+      "ERROR: No rows have all of the required columns."
+    ))
+    df <- df[case, ]
+    as_uploaded <- as_uploaded[case, ]
+    tested <- lapply(numbers()[cols_tested], `[`, case)
+
+    # Nothing is tested until every value is a number beyond doubt.
+    unclear <- find_unclear(as_uploaded, decimal_mark())
+    if (length(unclear) > 0L) {
+      validate(paste("ERROR:", unclear_message(unclear)))
+    }
+    for (col in cols_tested) {
+      bad <- as_uploaded[[col]][is.na(tested[[col]])]
+      validate(need(
+        length(bad) == 0L,
+        paste0(
+          "ERROR: The \"",
+          col,
+          "\" column must contain numbers only",
+          if (decimal_mark() != "ask") {
+            paste0(", written with ", name_mark(decimal_mark()))
+          },
+          ". Found: ",
+          quote_values(bad)
+        )
+      ))
+    }
+    find_not_counts <- function(col) {
+      number <- as.numeric(tested[[col]])
+      as_uploaded[[col]][!is_whole_number(number) | number < 1]
+    }
+
     # The items go to scrutiny as an `items_averaged` column, from the items
     # column or the sidebar. Set here, not at upload: duplicate analysis must
     # see the data as uploaded. DEBIT takes no items.
-    items <- NULL
-    if (input$name_test != "DEBIT") {
-      items_col_name <- chosen_cols()$items_col
-      if (!uses_items() || !items_col_active()) {
-        items <- effective_items()
-      } else {
-        # First, because a key column was renamed and would not be found.
-        validate(need(
-          !items_col_name %in% unlist(chosen_cols()[c("x", "sd", "n")]),
-          paste0(
-            "ERROR: The \"",
-            items_col_name,
-            "\" column can't be the items column as well."
-          )
-        ))
-        validate(need(
-          items_col_name %in% names(df),
-          paste0(
-            "ERROR: Items column \"",
-            items_col_name,
-            "\" not found in the data."
-          )
-        ))
-        items <- df[[items_col_name]]
-        validate(need(
-          is.numeric(items),
-          paste0(
-            "ERROR: The items column (\"",
-            items_col_name,
-            "\") must be a numeric column, not strings."
-          )
-        ))
-        bad_items <- items[!is_whole_number(items) | items < 1]
-        bad_items <- bad_items[!is.na(bad_items)]
-        validate(need(
-          length(bad_items) == 0L,
-          paste0(
-            "ERROR: The items column (\"",
-            items_col_name,
-            "\") must contain positive whole numbers only. Found: ",
-            quote_values(bad_items)
-          )
-        ))
-        df[[items_col_name]] <- NULL
-      }
+    items <- if (input$name_test != "DEBIT" && is.null(items_col_name)) {
+      effective_items()
     }
+    if (!is.null(items_col_name)) {
+      bad_items <- find_not_counts(items_col_name)
+      validate(need(
+        length(bad_items) == 0L,
+        paste0(
+          "ERROR: The items column (\"",
+          items_col_name,
+          "\") must contain positive whole numbers only. Found: ",
+          quote_values(bad_items)
+        )
+      ))
+      items <- as.numeric(tested[[items_col_name]])
+      df[[items_col_name]] <- NULL
+    }
+
     # These can't be recomputed: they are the user's own. Set aside, because
     # scrutiny adds columns of the same names, until rename_after_testing(). But
     # next to a `consistency` column, `reason` explains an earlier verdict.
@@ -890,6 +866,9 @@ server <- function(input, output, session) {
     names(df)[is_own] <- paste0(".", names(df)[is_own])
     # Columns that scrutiny adds itself make the mappers error, as in the
     # app's own downloads. The test recomputes them anyway.
+    if ("scrutiny_app_version" %in% names(df)) {
+      df <- select(df, -any_of(columns_of_download))
+    }
     df <- select(
       df,
       -any_of(c(
@@ -904,18 +883,7 @@ server <- function(input, output, session) {
     if (!is.null(items)) {
       df$items_averaged <- as.integer(round(items))
     }
-    # A missing item count would otherwise come back as "Undecidable".
-    case <- which(complete.cases(df[, intersect(
-      c(required_cols, "items_averaged"),
-      names(df)
-    )]))
-    df <- df[case, ]
-    validate(need(
-      nrow(df) > 0,
-      "ERROR: No rows have all of the required columns."
-    ))
-    n_num <- suppressWarnings(as.numeric(df$n))
-    bad_n <- df$n[is.na(n_num) | !is_whole_number(n_num) | n_num <= 0]
+    bad_n <- find_not_counts("n")
     validate(need(
       length(bad_n) == 0L,
       paste(
@@ -925,20 +893,9 @@ server <- function(input, output, session) {
       )
     ))
     # Accepted as whole, so make it whole: it may have a floating-point artefact.
-    if (!is.integer(df$n)) {
-      df$n <- round(n_num)
-    }
+    df$n <- round(as.numeric(tested$n))
+    df <- format_after_upload(df)
     for (key in setdiff(required_cols, "n")) {
-      bad <- df[[key]][is.na(suppressWarnings(as.numeric(df[[key]])))]
-      validate(need(
-        length(bad) == 0L,
-        paste0(
-          "ERROR: The \"",
-          key,
-          "\" column must contain numbers only. Found: ",
-          quote_values(bad)
-        )
-      ))
       too_fine <- df[[key]][decimal_places(df[[key]]) > max_digits]
       validate(need(
         length(too_fine) == 0L,
@@ -1273,17 +1230,14 @@ server <- function(input, output, session) {
   })
   # Server: duplicate analysis -------------------------------------------
 
-  # `x` and `sd` are kept as text for their trailing zeros, but every other
-  # column was typed on upload, which drops them. Compared as strings, "5.30"
-  # in `x` would then never match 5.3 elsewhere. Type them the same way here.
-  # (Decimal commas in `x` / `sd` are already normalised to points.)
+  # Every cell is compared as a number if it is one, and as uploaded otherwise. By
+  # cell, not by column: next to a single "n.r.", 5.30 would no longer match 5.3.
   duplicate_data <- reactive({
-    df <- user_data()
-    if (length(decimal_marks()$other) > 0L) {
-      validate(paste("ERROR:", ambiguous_message(decimal_marks()$other)))
+    df <- named_data()
+    if (length(unclear()) > 0L) {
+      validate(paste("ERROR:", unclear_message(unclear())))
     }
-    cols <- intersect(c("x", "sd"), names(df))
-    df[cols] <- suppressMessages(type_convert(df[cols], locale = locale_plain))
+    df[] <- Map(spell_alike, df, numbers())
     df
   })
 

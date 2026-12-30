@@ -325,6 +325,9 @@ write_download <- function(df, file, settings = list()) {
 # for their trailing zeros would sort as text, 10.92 before 4.10. As a factor,
 # they sort by its levels.
 long_table <- function(df, rownames = FALSE) {
+  is_number_text <- function(col) {
+    is.character(col) && !anyNA(number_text(col[!is.na(col)], "."))
+  }
   sort_by_value <- function(col) {
     factor(col, levels = unique(col[order(as.numeric(col))]))
   }
@@ -356,109 +359,131 @@ styled_table_div <- function(output_id) {
 }
 
 
+# Reading numbers ---------------------------------------------------------
+
+# A string only counts as a number if there is no doubt which one it denotes. The
+# other values and the column separator are no evidence. Either the string is
+# clear by itself, or the user has to choose the decimal mark. Anything else is
+# text and stays as uploaded: "1,2,3", "5'11", "1 200", "45%".
+
+# A number as R writes it, for `mark` "." or ",". Returned as text, because a
+# double loses trailing zeros. NA if the string is no number in that notation.
+# Thousands separators only count in full groups of three. "001" is an ID, and so
+# is anything with more than 15 digits, which a double can't hold. `[0-9]`,
+# because `\\d` also matches the digits of other scripts.
+number_text <- function(values, mark) {
+  if (mark == ",") {
+    values <- chartr(".,", ",.", values)
+  }
+  grouped <- "^[-+]?[1-9][0-9]{0,2}(,[0-9]{3})+(\\.[0-9]+)?$"
+  grouped <- str_detect(values, grouped) %in% TRUE
+  values[grouped] <- str_remove_all(values[grouped], ",")
+  plain <- paste0(
+    "^[-+]?((0|[1-9][0-9]{0,14})(\\.[0-9]+)?|\\.[0-9]+)",
+    "([eE][-+]?[0-9]{1,2})?$"
+  )
+  values[!str_detect(values, plain) %in% TRUE] <- NA
+  values
+}
+
+# Would a string be a number if only the decimal mark were known? Not if it is one
+# already, like "4.10", unless it can also be read differently, like "1.200".
+is_unclear <- function(values) {
+  point <- number_text(values, ".")
+  comma <- number_text(values, ",")
+  is_clear <- point == values & (is.na(comma) | comma == point)
+  (!is.na(point) | !is.na(comma)) & !is_clear %in% TRUE
+}
+
+# `mark` is the user's choice: ".", ",", or "ask". Unclear strings are NA until
+# the user has chosen.
+read_numbers <- function(values, mark) {
+  if (mark != "ask") {
+    return(number_text(values, mark))
+  }
+  replace(number_text(values, "."), is_unclear(values), NA)
+}
+
+# The strings in a data frame that the user must decide about
+find_unclear <- function(df, mark) {
+  if (mark != "ask") {
+    return(character(0L))
+  }
+  unlist(lapply(df, \(col) col[is_unclear(col)]), use.names = FALSE)
+}
+
+# Those that would be numbers with the other decimal mark, not the chosen one.
+# `numbers` is from read_numbers(), by column.
+find_misfits <- function(df, numbers, mark) {
+  if (mark == "ask") {
+    return(character(0L))
+  }
+  text <- unlist(
+    Map(\(col, number) col[is.na(number)], df, numbers),
+    use.names = FALSE
+  )
+  text[!is.na(number_text(text, if (mark == ".") "," else "."))]
+}
+
+name_mark <- function(mark) {
+  if (mark == ".") "a decimal point" else "a decimal comma"
+}
+
+unclear_message <- function(values) {
+  example <- values[1L]
+  reading <- function(mark) {
+    number <- as.numeric(number_text(example, mark))
+    # Not 1e+05
+    if (is.na(number)) {
+      "not a number"
+    } else {
+      format(number, scientific = FALSE, digits = 15L)
+    }
+  }
+  paste0(
+    "It is unclear which numbers these are: ",
+    quote_values(values),
+    ". With a decimal point, \"",
+    example,
+    "\" is ",
+    reading("."),
+    ". With a decimal comma, it is ",
+    reading(","),
+    ". Choose the decimal mark on the \"Data upload\" page."
+  )
+}
+
+misfit_message <- function(values, mark) {
+  paste0(
+    "Not numbers with ",
+    name_mark(mark),
+    ", so they are left as text: ",
+    quote_values(values),
+    "."
+  )
+}
+
+# One spelling per number, so that 5.30 and 5.3 are duplicates. All else is
+# compared as uploaded. `numbers` is from read_numbers().
+spell_alike <- function(values, numbers) {
+  numbers <- as.numeric(numbers)
+  is_number <- !is.na(numbers)
+  values[is_number] <- formatC(
+    numbers[is_number],
+    digits = 15L,
+    width = 1L,
+    format = "fg"
+  )
+  values
+}
+
+
 # Other -------------------------------------------------------------------
 
 # Predicate to test if all elements of a vector are whole numbers. This function
 # uses some code from the `?integer` documentation.
 is_whole_number <- function(x, tolerance = .Machine$double.eps^0.5) {
   abs(x - round(x)) < tolerance
-}
-
-# A text column in which every value is a number
-is_number_text <- function(col) {
-  is.character(col) &&
-    !anyNA(suppressWarnings(as.numeric(col[!is.na(col)])))
-}
-
-# For type_convert() after plain_numbers(), which leaves no commas in numbers. By
-# default, readr would drop those in "1,2,3" and read 123.
-locale_plain <- readr::locale(grouping_mark = "'")
-
-# A single comma or point before exactly three digits: "1,200" may be 1200 or 1.2.
-# "0,812" can only be a decimal.
-is_ambiguous <- function(values, marks = ".,") {
-  str_detect(values, paste0("^[-+]?[1-9]\\d{0,2}[", marks, "]\\d{3}$")) %in%
-    TRUE
-}
-
-# Can a number only be read with a decimal point? True of "4.10" and "1,234.5",
-# but also of "1,234,567".
-needs_point <- function(values) {
-  thousands <- "[1-9]\\d{0,2}(,\\d{3})"
-  pattern <- paste0(
-    "^[-+]?(\\d*\\.\\d+|",
-    thousands,
-    "+\\.\\d+|",
-    thousands,
-    "{2,})$"
-  )
-  str_detect(values, pattern) %in% TRUE & !is_ambiguous(values)
-}
-
-swap_marks <- function(values) chartr(".,", ",.", values)
-
-# The decimal mark that the numbers in a data frame show, or NA if they show none
-# or both. Where commas separate the columns, nobody groups thousands by points,
-# so that even 4.120 shows one.
-detect_decimal_mark <- function(df, delim = "") {
-  values <- unlist(df, use.names = FALSE)
-  point <- any(needs_point(values)) ||
-    (delim == "," && any(is_ambiguous(values, ".")))
-  comma <- any(needs_point(swap_marks(values)))
-  if (point == comma) {
-    NA_character_
-  } else if (point) {
-    "."
-  } else {
-    ","
-  }
-}
-
-# Numbers as R writes them, but still as text: a decimal point and no thousands
-# separators. `mark` only decides the ambiguous ones; if it is NA, they stay as
-# they are. Other text is left alone.
-plain_numbers <- function(values, mark) {
-  ambiguous <- is_ambiguous(values)
-  has_comma <- needs_point(swap_marks(values)) | (ambiguous & mark %in% ",")
-  has_point <- needs_point(values) | (ambiguous & mark %in% ".")
-  values[has_comma] <- swap_marks(values[has_comma])
-  is_number <- has_comma | has_point
-  values[is_number] <- str_remove_all(values[is_number], ",")
-  values
-}
-
-ambiguous_message <- function(values) {
-  example <- values[1L]
-  decimal <- as.numeric(str_replace(example, ",", "."))
-  # As text: 100000 would print as 1e+05.
-  thousands <- str_remove(example, "[.,]")
-  has_point <- str_detect(example, fixed("."))
-  paste0(
-    "These numbers can be read in two ways: ",
-    quote_values(values),
-    ". With a decimal point, \"",
-    example,
-    "\" is ",
-    if (has_point) decimal else thousands,
-    ". With a decimal comma, it is ",
-    if (has_point) thousands else decimal,
-    ". Choose the decimal mark on the \"Data upload\" page."
-  )
-}
-
-# The app says how it read such numbers, so that the user can object.
-settled_message <- function(values, mark) {
-  paste0(
-    "Read with a decimal ",
-    if (mark == ".") "point" else "comma",
-    ", which the data show: ",
-    quote_values(values),
-    ". For example, \"",
-    values[1L],
-    "\" is ",
-    plain_numbers(values[1L], mark),
-    ". If this is wrong, choose the decimal mark on the left."
-  )
 }
 
 # Double columns holding only whole numbers display better as integers. Only
@@ -488,6 +513,21 @@ format_after_upload <- function(df) {
     )
   )
 }
+
+# What the app adds to a download of test results. If such a file is uploaded, these
+# columns are about the earlier test, and would pile up next to the new ones.
+columns_of_download <- c(
+  "case",
+  "decimal_places_mean",
+  "decimal_places_percentage",
+  "decimal_places_sd",
+  "expected_inconsistency_rate_for_random_means",
+  "expected_inconsistency_rate_for_random_percentages",
+  "test_rounding",
+  "test_data_type",
+  "scrutiny_app_version",
+  "scrutiny_version"
+)
 
 # No paper reports more decimal places than this. A value showing more, like
 # 0.30000000000000004, is a floating-point artefact of the software that wrote
