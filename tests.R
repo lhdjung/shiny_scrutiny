@@ -127,7 +127,6 @@ text <- c(
   "1'200",
   "1 200",
   "1\u00a0200",
-  "\u22124.1",
   "\u0663",
   "45%",
   "<.001",
@@ -177,6 +176,27 @@ check("a chosen mark reads only what is written that way", {
     ) &&
     is.na(read_numbers("4.10", ","))
 })
+# Typeset numbers. A raised point can't be anything else: 1\u00b7200 is not 1200.
+check("a raised point is a decimal point, whatever the mark", {
+  raised <- c("5\u00b720", "1\u00b7200", "0\u221945", "1,234\u22c55")
+  !any(is_unclear(raised)) &&
+    all(vapply(c("ask", ".", ","), FUN.VALUE = TRUE, \(mark) {
+      identical(
+        read_numbers(raised, mark),
+        c("5.20", "1.200", "0.45", "1234.5")
+      )
+    })) &&
+    length(c(find_unclear(raised, "ask"), find_decided(raised, ","))) == 0L
+})
+check("a minus sign, Unicode hyphen, or en dash makes a number negative", {
+  negative <- paste0(c("\u2212", "\u2010", "\u2011", "\u2013"), "5.20")
+  !any(is_unclear(negative)) &&
+    all(read_numbers(negative, "ask") == "-5.20") &&
+    identical(read_numbers("\u22121\u00b7200", ","), "-1.200") &&
+    is_unclear("\u22121,200") &&
+    identical(read_numbers("\u22121,200", ","), "-1.200") &&
+    all(is.na(read_numbers(c("5\u22127", "\u2212", "1\u00b72\u00b73"), "ask")))
+})
 check("strings that don't fit the chosen mark are found", {
   d <- tibble(a = c("4.10", "4,10", "a"), b = c("1,2,3", "7", NA))
   misfits <- \(mark) find_misfits(d, lapply(d, read_numbers, mark), mark)
@@ -202,28 +222,167 @@ check("a number is spelled the same way next to text and next to numbers", {
   setequal(numeric$value, spelled$value) && nrow(spelled) == 6L
 })
 
-# GRIMMER can't fail an ordinary SD at n = 5000, but still an impossible one.
+# At n = 5000, GRIMMER passes any ordinary SD, but one that is too small for its
+# mean still fails. So it is informative there. It isn't for an SD without decimals.
 large <- grimmer_map(
   tibble(
-    x = c(4.21, 4.21, 4.50, 4.21),
-    sd = c(1.23, 1.23, 0.1, 0.5),
-    n = c(90, 5000, 5000, 150)
+    x = c(4.21, 4.50, 45.2, 45.2),
+    sd = c(1.23, 0.1, 12, 12),
+    n = c(5000, 5000, 130, 129)
   ),
-  digits_x = 2,
-  digits_sd = 2,
+  digits_x = c(2, 2, 1, 1),
+  digits_sd = c(2, 2, 0, 0),
   items_averaged = 1,
   data_type = "integer"
 )
-check(
-  "GRIMMER rows are untestable only if they can't fail",
-  identical(is_untestable(large), c(FALSE, TRUE, FALSE, FALSE))
+check("GRIMMER is uninformative only if nothing can fail it", {
+  identical(large$consistency, c(TRUE, FALSE, TRUE, TRUE)) &&
+    identical(
+      is_uninformative(large, "sd_sample", "up_or_down"),
+      c(FALSE, FALSE, TRUE, FALSE)
+    )
+})
+
+# GRIMMER by hand, for n >= 5: some sum S of the n * items numbers gives the mean,
+# and some sum of squares Q gives the SD. Each participant's sum and its square are
+# both odd or both even, so S and Q are, too. Q is lowest for the most even split.
+sd_meanings <- c("sd_sample", "sd_pop", "sd_sample_or_pop", "se")
+divisors <- function(n, sd_meaning) {
+  switch(
+    sd_meaning,
+    sd_sample = n - 1,
+    sd_pop = n,
+    sd_sample_or_pop = c(n - 1, n),
+    se = (n - 1) * n
+  )
+}
+grimmer_by_hand <- function(x, sd, n, items, digits_x, digits_sd, sd_meaning) {
+  u <- 0.5 * c(-1, 1)
+  s <- (x + u * 10^-digits_x) * n * items + c(-1, 1) * 1e-7
+  s <- setdiff(floor(s[1L]):floor(s[2L]), floor(s[1L]))
+  ends <- pmax(sd + u * 10^-digits_sd, 0)^2 * items^2
+  for (per_var in divisors(n, sd_meaning)) {
+    lowest <- (s %/% n)^2 * n + (s %% n) * (2 * (s %/% n) + 1)
+    from <- pmax(ceiling(ends[1L] * per_var + s^2 / n - 1e-7), lowest)
+    from <- from + (from - s) %% 2
+    if (any(from <= ends[2L] * per_var + s^2 / n + 1e-7)) {
+      return(TRUE)
+    }
+  }
+  FALSE
+}
+# Every mean from 7 to 8, and every SD up to 20 steps. Beyond, the SD's range is
+# wider still.
+can_fail <- function(n, items, digits_x, digits_sd, sd_meaning) {
+  for (sd in 0:20 / 10^digits_sd) {
+    for (x in 7 + seq(0, 10^digits_x - 1) / 10^digits_x) {
+      if (!grimmer_by_hand(x, sd, n, items, digits_x, digits_sd, sd_meaning)) {
+        return(TRUE)
+      }
+    }
+  }
+  FALSE
+}
+conditions <- bind_rows(
+  expand.grid(
+    n = c(5, 12, 44, 45, 80, 99, 100, 101),
+    items = 1:2,
+    digits_x = 0:1,
+    digits_sd = 0:1
+  ),
+  expand.grid(n = c(80, 95, 96, 99, 100), items = 1, digits_x = 2, digits_sd = 0)
 )
-check("an impossible SD stays inconsistent", isFALSE(large$consistency[3]))
-check(
-  "an untestable row has no verdict, and says why",
-  is.na(mark_untestable(large)$consistency[2]) &&
-    mark_untestable(large)$reason[2] == "Sample too large"
-)
+for (sd_meaning in sd_meanings) {
+  check(paste("by hand, uninformative means it can't fail:", sd_meaning), {
+    by_hand <- !unlist(do.call(
+      Map,
+      c(unname(conditions), f = can_fail, sd_meaning = sd_meaning)
+    ))
+    app <- do.call(
+      grimmer_uninformative,
+      c(conditions, sd_meaning = sd_meaning, rounding = "up_or_down")
+    )
+    any(by_hand) && !all(by_hand) && identical(app, by_hand)
+  })
+}
+# Bounds against every data set of n scores, each the mean of `items` whole numbers
+# from `mn` to `mx`. An SD is possible if some data set with a mean in the rounding
+# range has one in the SD's.
+bounds_by_hand <- function(mn, mx, items, n, sd_meaning, digits_x) {
+  scores <- (mn * items):(mx * items) / items
+  picks <- combn(length(scores) + n - 1L, n) - 0:(n - 1L)
+  data <- matrix(scores[picks], n)
+  means <- colMeans(data)
+  sum_sq_dev <- colSums((data - rep(means, each = n))^2)
+  sds <- sqrt(sum_sq_dev / min(divisors(n, sd_meaning)))
+  half <- 0.5 * 10^-digits_x
+  cases <- expand.grid(
+    x = round(seq(mn - 3 * half, mx + 3 * half, by = 2 * half), digits_x),
+    sd = round(seq(0, max(sds) + 0.1, by = 0.01), 2)
+  )
+  highest <- vapply(cases$x, FUN.VALUE = 0, \(x) {
+    max(-1, sds[abs(means - x) <= half + 1e-9])
+  })
+  # No whole numbers have such a mean, so it is not about the SD.
+  cases <- cases[highest >= 0, ]
+  highest <- highest[highest >= 0]
+  k <- nrow(cases)
+  app <- check_bounds(
+    tibble(
+      cases,
+      n = n,
+      items_averaged = items,
+      digits_x = digits_x,
+      digits_sd = 2,
+      reason = "Passed all"
+    ),
+    rep(mn, k),
+    rep(mx, k),
+    "up_or_down",
+    sd_meaning
+  )
+  too_high <- cases$sd - 0.005 > highest + 1e-9
+  identical(app, if_else(too_high, "SD too high", "Passed"))
+}
+for (sd_meaning in sd_meanings) {
+  check(paste("bounds agree with every small data set:", sd_meaning), {
+    all(
+      bounds_by_hand(1, 5, 1, 5, sd_meaning, 2),
+      bounds_by_hand(1, 5, 1, 4, sd_meaning, 1),
+      bounds_by_hand(1, 5, 1, 7, sd_meaning, 0),
+      bounds_by_hand(-2, 1, 1, 7, sd_meaning, 1),
+      bounds_by_hand(0, 1, 3, 6, sd_meaning, 2),
+      bounds_by_hand(1, 4, 2, 4, sd_meaning, 1),
+      bounds_by_hand(1, 7, 1, 2, sd_meaning, 0)
+    )
+  })
+}
+in_bounds <- function(x, sd, mn, mx, rounding = "up_or_down", ...) {
+  tibble(x, sd, n = 5, items_averaged = 1, digits_x = 1, digits_sd = 2, ...) |>
+    mutate(reason = "Passed all") |>
+    check_bounds(mn, mx, rounding, "sd_sample")
+}
+check("a mean is out of bounds if rounding can't explain it", {
+  identical(in_bounds(5.0, 0, 1, 4.95), "Passed") &&
+    identical(in_bounds(5.0, 0, 1, 4.94), "Mean out of bounds") &&
+    identical(in_bounds(5.0, 0, 1, 4.94, "ceiling"), "Passed") &&
+    identical(in_bounds(5.0, 0, 1, 4.95, "floor"), "Mean out of bounds")
+})
+check("...or an SD, with the rounding method that was chosen", {
+  # The highest SD is 2, and only the ceiling of a lower one can be 2.01.
+  identical(in_bounds(3.0, 2.01, 1, 5), "SD too high") &&
+    identical(in_bounds(3.0, 2.01, 1, 5, "ceiling"), "Passed") &&
+    identical(in_bounds(3.0, 2.01, 1, 5, "trunc"), "SD too high")
+})
+check("one bound alone only limits the mean, and none nothing", {
+  identical(in_bounds(3.0, 9, 1, NA), "Passed") &&
+    identical(in_bounds(0.3, 0, 1, NA), "Mean out of bounds") &&
+    identical(in_bounds(3.0, 9, NA, NA), NA_character_)
+})
+check("bounds that are no whole numbers still limit the SD", {
+  identical(in_bounds(3.0, 2.24, 0.9, 5), "Passed") &&
+    identical(in_bounds(3.0, 2.50, 0.9, 5), "SD too high")
+})
 
 # Numbers kept as text must sort by value.
 sorted <- long_table(tibble(
@@ -377,9 +536,12 @@ base <- list(
   sd = "sd",
   n = "n",
   items_col = "",
+  min_col = "",
+  max_col = "",
   decimal_mark = "ask",
   digits_x = 0,
   digits_sd = 0,
+  sd_meaning = "sd_sample",
   name_test = "GRIM",
   mean_percent = "Mean",
   items = 1,
@@ -632,7 +794,7 @@ testServer(shinyAppFile("app.R"), {
   check("...but the user does", {
     read_as(c("x,n", "4.120,25", "4.1,\"1,000\""), ".") == "4.120 25 / 4.1 1000"
   })
-  # Before 0.4.3, this was an error, too. Then, it was tested as 3.12.
+  # It must not be tested as 3.12.
   check("a mean that doesn't fit the chosen mark is refused", {
     msg <- read_as(c("x,n", "\"3,12\",25", "4.10,40"), ".")
     str_detect(msg, "with a decimal point\\. Found: \"3,12\"$")
@@ -829,27 +991,26 @@ testServer(shinyAppFile("app.R"), {
   )
 
   # At n = 1000, every one-decimal mean is attainable: GRIM
-  # passes 4.2 without testing it, and must not display that as a pass.
+  # passes 4.2 whatever the data, and must not display that as an ordinary pass.
   big <- csv(c("x,n", "4.2,1000", "4.10,25"))
   do.call(session$setInputs, modifyList(base, list(input_df = upload(big))))
   check(
-    "an untestable row is labelled as such",
-    startsWith(results_display()$Consistency[1], "Not testable")
+    "a row that can't fail is labelled as uninformative",
+    identical(results_display()$Consistency[1], "Consistent (uninformative)") &&
+      is.null(results_display()$Uninformative)
   )
   check(
-    "a tested row is not",
+    "one that can is not",
     identical(results_display()$Consistency[2], "Inconsistent")
   )
-  check(
-    "an untestable row downloads as NA, not a pass",
-    identical(
-      read.csv(output$download_consistency_test)$consistency,
-      c(NA, FALSE)
-    )
-  )
+  check("downloads say which rows are uninformative", {
+    df <- read.csv(output$download_consistency_test)
+    identical(df$consistency, c(TRUE, FALSE)) &&
+      identical(df$uninformative, c(TRUE, FALSE))
+  })
 
-  # One of two rows is testable, and it fails: a rate of 1, not 0.5.
-  check("untestable rows don't count as passes in the summary", {
+  # One of two rows is informative, and it fails: a rate of 1, not 0.5.
+  check("uninformative rows don't count as passes in the summary", {
     df_audit()$testable_cases == 1L &&
       df_audit()$emp_incon == 1 &&
       df_audit()$exp_incon == 0.75 &&
@@ -859,7 +1020,7 @@ testServer(shinyAppFile("app.R"), {
   all_big <- csv(c("x,n", "4.2,1000"))
   do.call(session$setInputs, modifyList(base, list(input_df = upload(all_big))))
   check(
-    "without testable rows, the sequences don't call them consistent",
+    "without inconsistent rows, there are no sequences",
     fail_msg(tested_df_seq()) == "No inconsistent cases to disperse from."
   )
   check("...and the summary has no rate", is.na(df_audit()$emp_incon))
@@ -1305,14 +1466,18 @@ testServer(shinyAppFile("app.R"), {
   )
   shown <- filter(results_seq_display(), Variable == "N")$Consistency
   check(
-    "some neighbors of n = 97 are not testable",
-    sum(startsWith(shown, "Not testable")) == 4L
+    "GRIM is uninformative for some neighbors of n = 97",
+    sum(shown == "Consistent (uninformative)") == 4L
   )
   check(
-    "untestable neighbors are no hits",
+    "uninformative neighbors are no hits",
     df_audit_seq()$hits_n == sum(shown == "Consistent") &&
       df_audit_seq()$hits_total == 16L &&
       df_audit_seq()$diff_n_down == -2L
+  )
+  check(
+    "downloaded sequences say which rows are uninformative",
+    sum(read.csv(output$download_consistency_test_seq)$uninformative) == 4L
   )
 
   # The app's own settings must not replace an uploaded column.
@@ -1505,22 +1670,311 @@ testServer(shinyAppFile("app.R"), {
     )
   }
 
-  # GRIMMER at a large sample size is no pass either.
-  big_sd <- csv(c("x,sd,n", "4.21,1.23,5000", "4.10,1.20,25"))
+  # GRIMMER can't fail an SD without decimals at n = 5000, but one with two.
+  big_sd <- csv(c("x,sd,n", "45.2,12,5000", "4.21,1.23,5000", "4.10,1.20,25"))
   do.call(
     session$setInputs,
     modifyList(base, list(input_df = upload(big_sd), name_test = "GRIMMER"))
   )
   check(
-    "an untestable GRIMMER row is labelled, counted, and downloaded as NA",
-    startsWith(results_display()$Consistency[1], "Not testable") &&
-      df_audit()$testable_cases == 1L &&
-      df_audit()$emp_incon == 1 &&
+    "an uninformative GRIMMER row is labelled, not counted, and downloaded",
+    identical(
+      results_display()$Consistency,
+      c("Consistent (uninformative)", "Consistent", "Inconsistent")
+    ) &&
+      df_audit()$testable_cases == 2L &&
+      df_audit()$emp_incon == 0.5 &&
       identical(
-        read.csv(output$download_consistency_test)$consistency,
-        c(NA, FALSE)
+        read.csv(output$download_consistency_test)$uninformative,
+        c(TRUE, FALSE, FALSE)
       )
   )
+
+  # A percentage of 145.5 passed GRIM.
+  for (name_test in c("GRIM", "DEBIT")) {
+    check(paste(name_test, "refuses percentages outside 0 to 100"), {
+      lines <- c("x,sd,n", "145.5,51.0,22", "-4.5,51.0,22", "45.5,51.0,22")
+      read_as(lines, "ask", name_test = name_test, mean_percent = "Percentage")
+      str_detect(
+        fail_msg(tested_df()),
+        "between 0 and 100\\. Found: \"145.5\", \"-4.5\"$"
+      )
+    })
+  }
+  # An SD of 150 got the advice to choose "Percentage", which was chosen.
+  check("DEBIT refuses SDs of percentages outside 0 to 100", {
+    lines <- c("x,sd,n", "45.5,150,22", "45.5,-5.0,22", "45.5,51.0,22")
+    read_as(lines, "ask", name_test = "DEBIT", mean_percent = "Percentage")
+    str_detect(
+      fail_msg(tested_df()),
+      "SDs of percentages must be between 0 and 100\\. Found: \"150\", \"-5.0\"$"
+    )
+  })
+  check("...but not 0, 100, or any mean", {
+    lines <- c("x,sd,n", "0,0,22", "100,0,22")
+    read_as(lines, "ask", mean_percent = "Percentage")
+    ends <- tested_df()$consistency
+    read_as(c("x,n", "145.5,22", "-4.5,22"), "ask")
+    all(ends, tested_df()$consistency)
+  })
+
+  # 10 of 22 people have sample SD 0.51 and population SD 0.498. The standard error
+  # is 0.11. Five whole numbers with mean 3.0 can have SD 1.90 only if it is a
+  # population SD or a standard error.
+  passes_as <- function(lines, name_test, ...) {
+    vapply(sd_meanings, USE.NAMES = FALSE, FUN.VALUE = TRUE, \(sd_meaning) {
+      read_as(lines, "ask", name_test = name_test, sd_meaning = sd_meaning, ...)
+      tested_df()$consistency
+    })
+  }
+  check("the kind of SD decides, in DEBIT", {
+    identical(
+      passes_as(c("x,sd,n", "0.455,0.498,22"), "DEBIT"),
+      c(FALSE, TRUE, TRUE, FALSE)
+    )
+  })
+  check("...and in GRIMMER", {
+    identical(
+      passes_as(c("x,sd,n", "2.0,0.58,3"), "GRIMMER"),
+      c(FALSE, FALSE, FALSE, TRUE)
+    ) &&
+      identical(
+        passes_as(c("x,sd,n", "3.0,1.90,5"), "GRIMMER"),
+        c(FALSE, TRUE, TRUE, TRUE)
+      )
+  })
+  check("...in dispersed sequences and their plot, too", {
+    # As a sample SD, 1.87 would be the hit in GRIMMER, and DEBIT had none.
+    hits <- function(line, name_test) {
+      read_as(
+        c("x,sd,n", line),
+        "ask",
+        name_test = name_test,
+        sd_meaning = "sd_pop"
+      )
+      stopifnot(plots(output$output_plot_seq))
+      filter(tested_df_seq(), consistency, var == "sd")$sd
+    }
+    isTRUE(all.equal(hits("0.455,0.45,22", "DEBIT"), 0.5)) &&
+      isTRUE(all.equal(hits("3.0,1.85,5", "GRIMMER"), 1.9))
+  })
+  check("...and in what is uninformative", {
+    n_informative <- function(sd_meaning) {
+      read_as(
+        c("x,sd,n", "4.2,1.3,100"),
+        "ask",
+        name_test = "GRIMMER",
+        sd_meaning = sd_meaning
+      )
+      df_audit()$testable_cases
+    }
+    n_informative("sd_sample") == 1L &&
+      n_informative("se") == 0L &&
+      results_display()$Consistency == "Consistent (uninformative)" &&
+      read.csv(output$download_consistency_test)$uninformative
+  })
+  check("downloads record the kind of SD, if it was tested", {
+    files <- c(
+      output$download_consistency_test,
+      output$download_consistency_test_summary
+    )
+    recorded <- vapply(files, \(file) read.csv(file)$test_sd_meaning, "")
+    session$setInputs(name_test = "GRIM")
+    all(recorded == "se") &&
+      is.null(read.csv(output$download_consistency_test)$test_sd_meaning)
+  })
+
+  # DEBIT refused percentages. Their SDs may be on either scale.
+  debit_pct <- c(
+    "x,sd,n",
+    "45.5,51.0,22",
+    "45.5,0.51,22",
+    "45.5,51,22",
+    "45.5,1,22",
+    "45.5,12.0,22",
+    "45.5,0.12,22"
+  )
+  read_as(debit_pct, "ask", name_test = "DEBIT", mean_percent = "Percentage")
+  check("DEBIT tests percentages, with SDs on either scale", {
+    identical(tested_df()$consistency, c(TRUE, TRUE, TRUE, FALSE, FALSE, FALSE))
+  })
+  check("...and shows them as reported", {
+    df <- results_display()
+    file <- read.csv(
+      output$download_consistency_test,
+      colClasses = "character"
+    )
+    sds <- c("51.0", "0.51", "51", "1", "12.0", "0.12")
+    all(df$Percentage == "45.5", file$percentage == "45.5") &&
+      identical(df$SD, sds) &&
+      identical(file$sd, sds) &&
+      all(df$`Decimal places (percentage)` == 1L) &&
+      identical(df$`Decimal places (SD)`, c(1L, 2L, 0L, 0L, 1L, 2L)) &&
+      !str_detect(output$precision_note$html, "decimal places? .*percent")
+  })
+  check("...also in dispersed sequences, in steps of the reported decimals", {
+    varied <- function(case, var) {
+      df <- filter(results_seq_display(), Case == case, Variable == var)
+      df[[var]]
+    }
+    identical(varied(5L, "Percentage")[1:2], c("45.0", "45.1")) &&
+      identical(varied(5L, "SD")[5:6], c("11.9", "12.1")) &&
+      identical(varied(6L, "SD")[5:6], c("0.11", "0.13")) &&
+      identical(varied(4L, "SD")[1:2], c("0", "2")) &&
+      identical(df_audit_seq()$x, rep("45.5", 3L)) &&
+      identical(df_audit_seq()$sd, c("1", "12.0", "0.12"))
+  })
+  check("...the summary, on one scale", {
+    df <- rename_after_audit(df_audit(), percent())
+    isTRUE(all.equal(df$`Mean of percentages`, 45.5)) &&
+      isTRUE(all.equal(
+        df$`Mean of SDs (percentage points)`,
+        mean(c(51, 51, 51, 1, 12, 12))
+      ))
+  })
+  check("...and the plots", {
+    plots(output$output_plot) && plots(output$output_plot_seq)
+  })
+  check("means are still not taken for percentages", {
+    session$setInputs(mean_percent = "Mean")
+    str_detect(fail_msg(tested_df()), "only works .* choose \"Percentage\"")
+  })
+
+  # Typeset numbers blocked the whole table. A lone dash is still a missing value.
+  typeset <- c(
+    "x,n,other",
+    "\u22125.20,30,-5.2",
+    "5\u00b720,30,\u20115.2",
+    "1\u00b7200,30,7",
+    "\u2212,30,8",
+    "\u2013,30,9"
+  )
+  for (mark in c("ask", ".")) {
+    check(paste("typeset numbers are tested, decimal mark:", mark), {
+      read_as(typeset, mark) == "-5.20 30 / 5.20 30 / 1.200 30" &&
+        identical(test_input()$digits_x, c(2L, 2L, 3L)) &&
+        n_dropped() == 2L
+    })
+  }
+  check("a raised point isn't a thousands separator in a comma file", {
+    read_as(c("x;n", "1\u00b7200;30"), ",") == "1.200 30" && !nzchar(note())
+  })
+  check("duplicates are found despite typesetting", {
+    read_as(typeset, "ask")
+    counts <- duplicate_count_df()
+    found <- match(c("-5.2", "5.2", "1.2"), counts$value)
+    identical(counts$frequency[found], c(3L, 1L, 1L))
+  })
+
+  # Five ratings from 1 to 5 with mean 3 have an SD of at most 2.
+  limits <- c(
+    "x,sd,n,lo,hi,k",
+    "3.0,2.00,5,1,5,1",
+    "3.0,2.24,5,1,5,1",
+    "5.4,0.55,5,1,5,1",
+    "3.0,2.24,5,1,,1",
+    "3.0,2.24,5,,,1"
+  )
+  bounded <- function(lines, ...) {
+    read_as(lines, "ask", min_col = "lo", max_col = "hi", ...)
+  }
+  bounded(limits, name_test = "GRIMMER")
+  verdicts <- c("Passed", "SD too high", "Mean out of bounds", "Passed", NA)
+  check("means and SDs are checked against the bounds of their row", {
+    identical(results_display()$Bounds, verdicts) &&
+      identical(read.csv(output$download_consistency_test)$bounds, verdicts)
+  })
+  check("...which leaves the other verdicts and the row count alone", {
+    all(tested_df()$consistency) &&
+      df_audit()$incon_cases == 0L &&
+      n_dropped() == 0L
+  })
+  check("...and is counted in the summary", {
+    df <- rename_after_audit(df_audit(), FALSE)
+    df$`Cases checked against bounds` == 4L && df$`Cases out of bounds` == 2L
+  })
+  check("downloads name the columns with the bounds", {
+    df <- read.csv(output$download_consistency_test)
+    identical(unique(df$test_minimum), "lo") &&
+      identical(unique(df$test_maximum), "hi")
+  })
+  check("GRIM only checks the mean", {
+    session$setInputs(name_test = "GRIM")
+    identical(
+      results_display()$Bounds,
+      c("Passed", "Passed", "Mean out of bounds", "Passed", NA)
+    )
+  })
+  check("DEBIT and percentages ignore the bounds, even unusable ones", {
+    lines <- c("x,sd,n,lo,hi", "0.455,0.51,22,9,a")
+    bounded(lines, name_test = "DEBIT")
+    debit <- names(results_display())
+    bounded(lines, mean_percent = "Percentage")
+    !"Bounds" %in% c(debit, names(results_display()))
+  })
+  # An SD of 1.90 passes GRIMMER only as a population SD, where the limit is 1.79.
+  check("an SD must pass GRIMMER and the bounds as the same kind of SD", {
+    lines <- c("x,sd,n,lo,hi", "3.0,1.90,5,1,5")
+    kinds <- vapply(sd_meanings[1:3], FUN.VALUE = "", \(sd_meaning) {
+      bounded(lines, name_test = "GRIMMER", sd_meaning = sd_meaning)
+      paste(tested_df()$consistency, results_display()$Bounds)
+    })
+    identical(
+      unname(kinds),
+      c(
+        "FALSE Passed",
+        "TRUE SD too high",
+        "TRUE SD too high as a population SD"
+      )
+    )
+  })
+  check("items count for the highest SD", {
+    lines <- c("x,sd,n,lo,hi,k", "3.0,2.24,5,1,5,2")
+    bounded(lines, name_test = "GRIMMER", items_col = "k")
+    results_display()$Bounds == "SD too high"
+  })
+  check("unusable bounds are explained", {
+    bounds_msg <- function(lo, hi, min_col = "lo") {
+      lines <- c("x,n,lo,hi", paste("3.0,5", lo, hi, sep = ","))
+      read_as(lines, "ask", min_col = min_col, max_col = "hi")
+      fail_msg(tested_df())
+    }
+    all(
+      str_detect(bounds_msg("a", "5"), "\"lo\" column .* Found: \"a\"$"),
+      str_detect(bounds_msg("1.000", "5"), "unclear which .*\"1.000\""),
+      str_detect(bounds_msg("5", "1"), "minimum can't .* Found: \"5 to 1\"$"),
+      str_detect(bounds_msg("1", "5", "n"), "\"n\" column can't be the min"),
+      str_detect(bounds_msg("1", "5", "hi"), "\"hi\" column can't be the min")
+    )
+  })
+
+  # Integers overflow at 2.1 billion. The SD of 0 made it a raw error.
+  check("a very large mean times n doesn't stop GRIMMER", {
+    read_as(
+      c("x,sd,n", "100000.00,0.00,50000", "5.20,2.53,30"),
+      "ask",
+      name_test = "GRIMMER"
+    )
+    identical(tested_df()$consistency, c(TRUE, FALSE)) &&
+      identical(results_display()$N, c(50000L, 30L))
+  })
+
+  # What the app adds to a download doesn't pile up if it is tested again.
+  check("testing a download with all of these again adds no columns", {
+    bounded(limits, name_test = "GRIMMER", sd_meaning = "sd_pop")
+    once <- read.csv(output$download_consistency_test)
+    session$setInputs(
+      input_df = upload(output$download_consistency_test),
+      x = "mean"
+    )
+    twice_tested <- read.csv(output$download_consistency_test)
+    setequal(names(once), names(twice_tested)) &&
+      identical(once[names(twice_tested)], twice_tested)
+  })
+  check("a column of the user's own called bounds survives", {
+    read_as(c("x,sd,n,bounds", "5.20,2.54,30,1-7"), "ask", name_test = "GRIMMER")
+    read.csv(output$download_consistency_test)$bounds == "1-7"
+  })
 
   # The example data gets its two decimal places back.
   do.call(
@@ -1563,7 +2017,14 @@ testServer(shinyAppFile("app.R"), session = browser_session, {
     rm(list = names(values), envir = sent)
     do.call(session$setInputs, values)
   }
-  none <- list(x = "", sd = "", n = "", items_col = "")
+  none <- list(
+    x = "",
+    sd = "",
+    n = "",
+    items_col = "",
+    min_col = "",
+    max_col = ""
+  )
   do.call(session$setInputs, modifyList(base, none))
 
   custom <- csv(c("mean,stdev,n,k", "4.10,1.20,25,1", "5.30,0.80,40,1"))
@@ -1599,9 +2060,13 @@ testServer(shinyAppFile("app.R"), session = browser_session, {
     mean_percent = "Percentage",
     digits_x = 3,
     digits_sd = 2,
-    items = 4
+    sd_meaning = "se",
+    items = 4,
+    min_col = "lo",
+    max_col = "stdev"
   )
-  session$setInputs(input_df = upload(csv(c("x,sd,n,k", "4.50,1.20,25,1"))))
+  next_file <- csv(c("x,sd,n,k,lo", "4.50,1.20,25,1,1"))
+  session$setInputs(input_df = upload(next_file))
   answer()
   check(
     "a new upload replaces the example data and preselects its own columns",
@@ -1616,6 +2081,11 @@ testServer(shinyAppFile("app.R"), session = browser_session, {
   check(
     "...as well as restored zeros and items per score",
     input$digits_x == 0 && input$digits_sd == 0 && input$items == 1
+  )
+  check("...and what the SDs were", input$sd_meaning == "sd_sample")
+  check(
+    "columns with bounds are offered, too, and kept if the new file has them",
+    input$min_col == "lo" && input$max_col == ""
   )
 })
 

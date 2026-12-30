@@ -24,6 +24,8 @@ The app provides an intuitive web interface that brings the powers of scrutiny t
 
 -   Duplicate detection
 
+To check just a few values, the [INSPECT-SR Consistency Tester](https://errors.shinyapps.io/inspect-sr-means-variances/) is the simple option: type them in instead of uploading a file.
+
 Run the tests with `Rscript tests.R`.
 
 ## License

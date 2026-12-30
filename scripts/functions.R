@@ -65,7 +65,7 @@ result_labels <- function(percent) {
 rename_after_testing <- function(df, percent, case = NULL) {
   df$data_type <- NULL
   # Uploaded ones are worth keeping. They were set aside before testing.
-  is_own <- names(df) %in% paste0(".", columns_of_test)
+  is_own <- names(df) %in% paste0(".", c(columns_of_test, columns_of_app))
   names(df)[is_own] <- str_remove(names(df)[is_own], "^\\.")
   if (!is.null(case)) {
     df <- as_tibble(c(list(case = case), as.list(df)), .name_repair = "minimal")
@@ -92,23 +92,29 @@ rename_after_audit <- function(df, percent) {
   values <- if (isTRUE(percent)) "percentages" else "means"
   cols <- c(
     "All cases" = "all_cases",
-    "Testable cases" = "testable_cases",
+    "Informative cases" = "testable_cases",
     "Inconsistent cases" = "incon_cases",
-    "Inconsistency rate (testable cases)" = "emp_incon",
+    "Inconsistency rate (informative cases)" = "emp_incon",
     "Failed GRIM" = "fail_grim",
     "Failed GRIMMER (test 1)" = "fail_test1",
     "Failed GRIMMER (test 3)" = "fail_test3",
-    "Mean of means" = "mean_x",
-    "Mean of SDs" = "mean_sd",
+    "Cases checked against bounds" = "bounds_cases",
+    "Cases out of bounds" = "out_of_bounds",
     "Distinct sample sizes" = "distinct_n",
     "Rows excluded (missing values)" = "excluded_rows"
   )
   cols[paste0(
     "Expected inconsistency rate for random ",
     values,
-    " (testable cases)"
+    " (informative cases)"
   )] <- "exp_incon"
   cols["Inconsistency rate / expected rate"] <- "ratio"
+  cols[paste("Mean of", values)] <- "mean_x"
+  # DEBIT's SDs may be on two scales, so their mean is on one.
+  cols[paste0(
+    "Mean of SDs",
+    if (isTRUE(percent)) " (percentage points)"
+  )] <- "mean_sd"
   rename(df, any_of(cols))
 }
 
@@ -230,48 +236,209 @@ card_header_help <- function(title, help) {
 
 # On screen, a verdict reads better as a word than as TRUE / FALSE. Downloads
 # keep the logical column for analysis.
-label_consistency <- function(df, untestable = FALSE) {
+label_consistency <- function(df) {
   df$Consistency <- if_else(
     df$Consistency,
     "Consistent",
     "Inconsistent",
     missing = "Undecidable"
   )
-  df$Consistency[which(untestable)] <- "Not testable (sample too large)"
+  # The summary of dispersed sequences has no such column.
+  df$Consistency[df[["Uninformative"]] %in% TRUE] <- "Consistent (uninformative)"
+  df$Uninformative <- NULL
   df
 }
 
-# Rows that pass because the sample is too large for the test to fail them.
-# GRIM: once `n` reaches 10 ^ digits, every mean is attainable, and the expected
-# inconsistency rate is 0. GRIMMER: the SD's rounding range must also span two
-# consecutive sums of squares, so that one of them has the right parity whatever
-# the SD. Then, only an SD too small for its mean still fails, and such a row
-# keeps its verdict. The range is that of the rounding method with the narrowest
-# one. Below n = 5, scrutiny runs a further check, so those rows are never
-# exempt. DEBIT has no such limit.
-is_untestable <- function(df) {
+# A test is uninformative for a row if and only if it can't fail: everything with
+# this sample size, these items, and these decimal places would pass. DEBIT never
+# is, because an SD can always be too large.
+is_uninformative <- function(df, sd_meaning, rounding) {
+  # GRIM: the share of means that fail
   if ("exp_incon" %in% names(df)) {
     return(df$exp_incon %in% 0)
   }
   if (!all(c("items_averaged", "digits_sd") %in% names(df))) {
     return(rep(FALSE, nrow(df)))
   }
-  unit <- 10^-df$digits_sd
-  width <- (df$n - 1) * df$items_averaged^2 * unit * (2 * df$sd - unit)
-  df$consistency %in%
-    TRUE &
-    df$n >= 5 &
-    df$n * df$items_averaged >= 10^df$digits_x &
-    width > 2
+  key <- paste(df$n, df$items_averaged, df$digits_x, df$digits_sd)
+  once <- df[!duplicated(key), ]
+  out <- grimmer_uninformative(
+    once$n,
+    once$items_averaged,
+    once$digits_x,
+    once$digits_sd,
+    sd_meaning,
+    rounding
+  )
+  out[match(key, unique(key))]
 }
 
-# The verdict on an untestable row is NA: TRUE would read as a pass.
-mark_untestable <- function(df) {
-  untestable <- is_untestable(df)
-  df$consistency[untestable] <- NA
-  if ("reason" %in% names(df)) {
-    df$reason[untestable] <- "Sample too large"
+# Can no mean and no SD with these decimal places fail GRIMMER? Found by testing them.
+# Whole steps in the mean change nothing, so one from 0 to 1 is enough. An SD of
+# more than `last` steps in its last decimal place always passes if 0 does: its
+# rounding range, narrowest if SDs are rounded up, then spans two consecutive sums
+# of squares of the right parity (`unit` is the sum of squares at one step). Below
+# n = 5, not all of these sums are possible, so this would prove nothing.
+grimmer_uninformative <- function(
+  n,
+  items,
+  digits_x,
+  digits_sd,
+  sd_meaning,
+  rounding
+) {
+  # As a double, because (n - 1) * n exceeds the integer range from n = 46342 on.
+  n <- as.numeric(n)
+  per_var <- switch(
+    sd_meaning,
+    sd_sample = n - 1,
+    sd_pop = n,
+    sd_sample_or_pop = n,
+    se = (n - 1) * n
+  )
+  unit <- per_var * items^2 / 100^digits_sd
+  last <- pmin(ceiling(1 / unit) + 1, 15)
+  passes <- function(i, x, sd) {
+    out <- grimmer_map(
+      tibble(
+        x = x / 10^digits_x[i],
+        sd = sd / 10^digits_sd[i],
+        n = n[i],
+        items_averaged = items[i]
+      ),
+      digits_x = digits_x[i],
+      digits_sd = digits_sd[i],
+      data_type = "integer",
+      sd_meaning = sd_meaning,
+      rounding = rounding
+    )
+    out$consistency %in% TRUE
   }
+  # Below half of 10^digits_x, some means are impossible with any rounding method.
+  # This also keeps the search small: means with 5 decimal places, where it would
+  # take a minute, need n * items >= 50,000.
+  rows <- which(n >= 5 & 2 * n * items >= 10^digits_x)
+  # Most others are settled by an SD of 0 with one of the hardest means for it.
+  if (length(rows) > 0L) {
+    rows <- rows[passes(rows, ceiling(10^digits_x[rows] / 2 / items[rows]), 0)]
+  }
+  all_pass <- vapply(rows, FUN.VALUE = TRUE, \(i) {
+    grid <- expand.grid(x = seq_len(10^digits_x[i]), sd = 0:last[i])
+    all(passes(rep(i, nrow(grid)), grid$x, grid$sd))
+  })
+  seq_along(n) %in% rows[all_pass]
+}
+
+# Largest possible sample SD of n scores, each the mean of `items` whole numbers
+# in [mn, mx], if the mean of the scores lies in [lo, hi]. This is below the
+# Bhatia–Davis bound unless every score can sit at mn or mx: five whole numbers
+# from 1 to 5 with mean 3 reach 2.00, not 2.24. Inf if it can't be worked out.
+whole_number_sd_max <- function(lo, hi, mn, mx, n, items) {
+  # In steps of 1 / items above mn, each score is a whole number from 0 to `w`,
+  # and the scores add up to a whole number from `from` to `to`.
+  w <- (mx - mn) * items
+  from <- ceiling((lo - mn) * items * n - 1e-6)
+  to <- floor((hi - mn) * items * n + 1e-6)
+  # For a given sum, the SD is largest with as many scores as possible at `w`,
+  # one taking what is left, and all others at 0.
+  sum_sq_dev <- function(total) {
+    rest <- total %% w
+    dev <- total * w - rest * (w - rest) - total^2 / n
+    if_else(total >= from & total <= to, dev, 0)
+  }
+  # Between two multiples of `w`, this is lowest somewhere inside, so the best sum
+  # is one of the ends or one of the multiples closest to the middle of the scale.
+  mid <- pmin(pmax(n * w / 2, from), to)
+  best <- pmax(
+    sum_sq_dev(from),
+    sum_sq_dev(to),
+    sum_sq_dev(floor(mid / w) * w),
+    sum_sq_dev(ceiling(mid / w) * w),
+    0
+  )
+  is_known <- mn == round(mn) & mx == round(mx) & w >= 1 & from <= to
+  if_else(is_known, sqrt(best / (n - 1)) / items, Inf)
+}
+
+# Can data from `mn` to `mx` have this mean and, for GRIMMER, this SD? Says "Passed"
+# or why not. NA without a minimum and maximum; one alone only limits the mean.
+# Reported values are rounded, so this only flags what nothing in their rounding
+# ranges allows. `eps` absorbs floating-point error at the ends of these.
+check_bounds <- function(df, mn, mx, rounding, sd_meaning) {
+  eps <- sqrt(.Machine$double.eps)
+  x <- roundwork::unround(df$x, rounding, digits = df$digits_x)
+  lo <- pmax(x$lower, mn, na.rm = TRUE)
+  hi <- pmin(x$upper, mx, na.rm = TRUE)
+  out <- if_else(lo > hi + eps, "Mean out of bounds", "Passed")
+  out[is.na(mn) & is.na(mx)] <- NA
+  if (!"digits_sd" %in% names(df)) {
+    return(out)
+  }
+  n <- as.numeric(df$n)
+  # Bhatia–Davis upper bound on the variance for data in [mn, mx] with mean m:
+  # (mx - m) * (m - mn), times n / (n - 1) for a sample. It is largest at the
+  # middle of the scale, so take the possible mean closest to that.
+  m <- pmin(pmax((mn + mx) / 2, lo), hi)
+  sd_max <- pmin(
+    sqrt(pmax((mx - m) * (m - mn), 0) * n / (n - 1)),
+    whole_number_sd_max(lo, hi, mn, mx, n, df$items_averaged)
+  )
+  # That is a sample SD. If GRIMMER only passed the SD as a population SD, it must
+  # be within bounds as one: it can't be a different kind of SD in each test.
+  only_pop <- endsWith(df$reason, "(population SD)") %in% TRUE
+  sd_max <- case_when(
+    sd_meaning == "se" ~ sd_max / sqrt(n),
+    sd_meaning == "sd_pop" | only_pop ~ sd_max * sqrt((n - 1) / n),
+    .default = sd_max
+  )
+  sd_lower <- roundwork::unround(df$sd, rounding, digits = df$digits_sd)$lower
+  too_high <- out %in% "Passed" & n >= 2 & (sd_lower > sd_max + eps) %in% TRUE
+  out[too_high] <- "SD too high"
+  out[too_high & only_pop] <- "SD too high as a population SD"
+  out
+}
+
+# DEBIT works on proportions: 45.5% is 0.455, with two more decimal places. The SD
+# of a percentage may be reported on either scale, as 0.51 or 51.0. It is in
+# percentage points if it is above 1 or has no decimals: read as proportions, "0"
+# and "1" would cover almost every SD that yes/no data can have. Any other is a
+# proportion unless it only fits in percentage points. `input` is test_input().
+as_proportions <- function(input, rounding, sd_meaning) {
+  digits_x <- input$digits_x + 2L
+  digits_points <- input$digits_sd + 2L
+  df <- input$df
+  df$x <- round(df$x / 100, digits_x)
+  points <- mutate(df, sd = round(sd / 100, digits_points))
+  in_points <- input$digits_sd == 0L | df$sd > 1
+  either <- which(!in_points)
+  if (length(either) > 0L) {
+    in_points[either] <- debit_map(
+      points[either, c("x", "sd", "n")],
+      digits_x = digits_x[either],
+      digits_sd = digits_points[either],
+      data_type = "integer",
+      sd_meaning = sd_meaning,
+      rounding = rounding
+    )$consistency %in% TRUE
+  }
+  df$sd <- if_else(in_points, points$sd, df$sd)
+  input$df <- df
+  input$digits_x <- digits_x
+  input$digits_sd <- if_else(in_points, digits_points, input$digits_sd)
+  input$sd_in_points <- in_points
+  input
+}
+
+# Back to percentages and SDs as reported, for display. `sd_in_points` is from
+# as_proportions(), and NULL if that wasn't needed.
+as_reported <- function(df, sd_in_points) {
+  if (is.null(sd_in_points)) {
+    return(df)
+  }
+  df$x <- df$x * 100
+  df$digits_x <- df$digits_x - 2L
+  df$sd <- df$sd * if_else(sd_in_points, 100, 1)
+  df$digits_sd <- df$digits_sd - if_else(sd_in_points, 2L, 0L)
   df
 }
 
@@ -366,8 +533,9 @@ styled_table_div <- function(output_id) {
 # other values and the column separator are no evidence. Either the string is
 # clear by itself, like "4.10" or "1.234,5", or the user has to choose the decimal
 # mark. Only the means and SDs in the app's own downloads are known to have
-# points. Anything else is
-# text and stays as uploaded: "1,2,3", "5'11", "1 200", "45%".
+# points. A raised point, as in The Lancet ("5·23"), is always a decimal point.
+# Anything else is text and stays as uploaded: "1,2,3", "5'11", "1 200", "45%".
+raised_point <- "[\u00b7\u2219\u22c5]"
 
 # A number as R writes it, for `mark` "." or ",". Returned as text, because a
 # double loses trailing zeros. NA if the string is no number in that notation.
@@ -375,9 +543,13 @@ styled_table_div <- function(output_id) {
 # is anything with more than 15 digits, which a double can't hold. `[0-9]`,
 # because `\\d` also matches the digits of other scripts.
 number_text <- function(values, mark) {
+  is_raised <- str_detect(values, raised_point) %in% TRUE
   if (mark == ",") {
-    values <- chartr(".,", ",.", values)
+    values[!is_raised] <- chartr(".,", ",.", values[!is_raised])
   }
+  values <- values |>
+    str_replace_all(raised_point, ".") |>
+    plain_minus()
   grouped <- "^[-+]?[1-9][0-9]{0,2}(,[0-9]{3})+(\\.[0-9]+)?$"
   grouped <- str_detect(values, grouped) %in% TRUE
   values[grouped] <- str_remove_all(values[grouped], ",")
@@ -389,6 +561,12 @@ number_text <- function(values, mark) {
   values
 }
 
+# Typeset articles have a minus sign, a Unicode hyphen, or an en dash before a
+# negative number.
+plain_minus <- function(values) {
+  str_replace(values, "^[\u2212\u2010\u2011\u2013]", "-")
+}
+
 # Would a string be a number if only the decimal mark were known? Not if it is one
 # already, like "4.10", unless it can also be read differently, like "1.200". Nor
 # if it has both marks: "1,234.5" and "1.234,5" can each be read in one way only.
@@ -396,7 +574,9 @@ is_unclear <- function(values) {
   point <- number_text(values, ".")
   comma <- number_text(values, ",")
   has_both <- str_detect(values, "\\.") & str_detect(values, ",")
-  is_clear <- has_both | (point == values & (is.na(comma) | comma == point))
+  is_clear <- has_both |
+    str_detect(values, raised_point) |
+    (point == plain_minus(values) & (is.na(comma) | comma == point))
   (!is.na(point) | !is.na(comma)) & !is_clear %in% TRUE
 }
 
@@ -558,6 +738,9 @@ format_after_upload <- function(df) {
   )
 }
 
+# Added by the app next to the test results
+columns_of_app <- c("uninformative", "bounds")
+
 # Columns that scrutiny adds. The mappers error if the data already have them.
 columns_of_test <- c(
   "consistency",
@@ -588,12 +771,17 @@ columns_of_download <- c(
   "decimal_places_sd",
   "expected_inconsistency_rate_for_random_means",
   "expected_inconsistency_rate_for_random_percentages",
+  "uninformative",
+  "bounds",
   "test_rounding",
   "test_data_type",
   "test_decimal_mark",
   "test_items_averaged",
   "test_decimal_places_mean",
   "test_decimal_places_sd",
+  "test_sd_meaning",
+  "test_minimum",
+  "test_maximum",
   "test_dispersion",
   "scrutiny_app_version",
   "scrutiny_version"

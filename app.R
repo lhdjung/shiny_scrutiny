@@ -70,6 +70,15 @@ ui <- page_navbar(
             means with GRIM or GRIMMER, instead of \"Items averaged per \
             score\"."
           ),
+        select_column("min_col", "Minimum column:") |>
+          tooltip(
+            "If the data has columns with the lowest and highest possible \
+            value, such as 1 and 7 for ratings from 1 to 7, choose them here \
+            and below. GRIM and GRIMMER then also check whether means and SDs \
+            are possible within these bounds. This is not done for \
+            percentages."
+          ),
+        select_column("max_col", "Maximum column:"),
         selectInput(
           "decimal_mark",
           "Decimal mark:",
@@ -100,15 +109,18 @@ ui <- page_navbar(
         tooltip("See \"About\" for more information."),
       # Mean / percentage selection:
       conditionalPanel(
-        "input.name_test === 'GRIM'",
+        "input.name_test !== 'GRIMMER'",
         selectInput(
           "mean_percent",
           label = "Mean or percentage?",
           choices = c("Mean", "Percentage")
         ) |>
           tooltip(
-            "For GRIM, if the \"x\" column in your data contains percentages, \
-            they will be deflated (that is, divided by 100) before testing."
+            "If the \"x\" column in your data contains percentages, \
+            they will be deflated (that is, divided by 100) before testing. \
+            For DEBIT, their SDs may be in percentage points (51.0) or \
+            proportions (0.51). An SD without decimals is taken to be in \
+            percentage points."
           )
       ),
       # Number of items:
@@ -157,6 +169,24 @@ ui <- page_navbar(
           tooltip(
             "As above, for the standard deviations. With 0, each is tested \
             as uploaded."
+          ),
+        selectInput(
+          "sd_meaning",
+          "SD reported as:",
+          choices = c(
+            "Sample SD" = "sd_sample",
+            "Population SD" = "sd_pop",
+            "Sample or population" = "sd_sample_or_pop",
+            "Standard error" = "se"
+          )
+        ) |>
+          tooltip(
+            "Sample SDs divide by N \u2013 1, population SDs by N. Keep \"Sample \
+            SD\", the most common kind, unless you have reason to doubt it: \
+            \"Sample or population\" misses more wrong SDs. A standard error \
+            is taken to be the sample SD divided by the square root of N. That \
+            of a percentage may be sqrt(p * (1 \u2013 p) / N) instead, which is \
+            slightly lower."
           )
       ),
       selectInput(
@@ -280,9 +310,11 @@ ui <- page_navbar(
         card_header_help(
           "Results by case",
           "Your data, tested for consistency. Case numbers are the row \
-          numbers of the data preview. \"Not testable\" means that the sample \
-          is too large for its decimal places: the test would pass \
-          practically any value."
+          numbers of the data preview. \"Uninformative\" means that the test \
+          can't fail: any values with these decimal places would pass at this \
+          sample size. For example, GRIM is uninformative for means with \
+          two decimal places if N is 100 or more. \"Bounds\" appears if you chose a minimum or \
+          maximum column. It does not affect \"Consistency\"."
         ),
         DT::DTOutput("output_df"),
         max_height = "500px",
@@ -291,11 +323,12 @@ ui <- page_navbar(
       card(
         card_header_help(
           "Visualization",
-          "Blue: consistent or not testable, red: inconsistent. For GRIM \
+          "Blue: consistent, red: inconsistent. For GRIM \
           and GRIMMER, the \
           grey background flags all combinations of mean and sample size \
           that fail GRIM, whether present in the data or not. A GRIMMER \
-          inconsistency can also lie outside of it."
+          inconsistency can also lie outside of it. DEBIT shows percentages \
+          as proportions."
         ),
         plotOutput("output_plot"),
         max_height = "500px",
@@ -306,8 +339,8 @@ ui <- page_navbar(
     card(
       card_header_help(
         "Summary of results by case",
-        "Simple summaries of testing your data. The rates only cover testable \
-        cases: those with too large a sample would pass anyway."
+        "Simple summaries of testing your data. The rates only cover \
+        informative cases, i.e., those that could have failed the test."
       ),
       styled_table_div("output_df_audit"),
       full_screen = TRUE
@@ -330,7 +363,7 @@ ui <- page_navbar(
       card(
         card_header_help(
           "Visualization of dispersed sequences",
-          "Blue: consistent or not testable, red: inconsistent. The cross \
+          "Blue: consistent, red: inconsistent. The cross \
           pattern emerges because values are varied up and down along both axes.
           For GRIM and GRIMMER, the grey background flags all combinations \
           of mean and sample size that fail GRIM, whether present in the \
@@ -346,8 +379,8 @@ ui <- page_navbar(
       card_header_help(
         "Summary of dispersed sequences",
         "A \"hit\" is a consistent value set found by varying the \
-        inconsistent numbers above. Those that are not testable don't count, \
-        because they would pass anyway. \"Hits for\" a variable \
+        inconsistent numbers above. It doesn't count if the test is \
+        uninformative there, because it can't fail. \"Hits for\" a variable \
         are those found by varying that variable. \"Least step difference\" \
         is the minimum number of steps between the reported values \
         of a variable and the nearby consistent ones. \
@@ -455,11 +488,23 @@ server <- function(input, output, session) {
   # choices for an upload outlast a look at the example.
   chosen_cols <- reactive({
     if (input$use_example_data_pigs5) {
-      list(x = "x", sd = "sd", n = "n", items_col = "")
+      list(x = "x", sd = "sd", n = "n")
     } else {
-      list(x = input$x, sd = input$sd, n = input$n, items_col = input$items_col)
+      list(
+        x = input$x,
+        sd = input$sd,
+        n = input$n,
+        items_col = input$items_col,
+        min_col = input$min_col,
+        max_col = input$max_col
+      )
     }
   })
+
+  # The name of an optional column, or NULL if none is chosen
+  optional_col <- function(key) {
+    if (isTruthy(chosen_cols()[[key]])) chosen_cols()[[key]]
+  }
 
   # An items column supersedes the scalar "Items averaged per score" input.
   items_col_active <- reactive(isTruthy(chosen_cols()$items_col))
@@ -514,7 +559,10 @@ server <- function(input, output, session) {
       locale = locale(encoding = encoding),
       # Placeholders that papers print for a missing value. Read as missing,
       # the row is dropped and counted; as text, it blocked the whole test.
-      na = c("", "NA", "N/A", "n/a", "NR", "-", "\u2013", "\u2014"),
+      na = c(
+        "", "NA", "N/A", "n/a", "NR", # fmt: skip
+        "-", "\u2013", "\u2014", "\u2212", "\u2010", "\u2011"
+      ),
       trim_ws = TRUE,
       show_col_types = FALSE
     )
@@ -545,8 +593,8 @@ server <- function(input, output, session) {
     if (is.null(cols)) {
       return()
     }
-    for (key in c("x", "sd", "n", "items_col")) {
-      preferred <- c(if (key != "items_col") key, isolate(input[[key]]))
+    for (key in c("x", "sd", "n", "items_col", "min_col", "max_col")) {
+      preferred <- c(if (!endsWith(key, "_col")) key, isolate(input[[key]]))
       updateSelectInput(
         session,
         key,
@@ -648,12 +696,14 @@ server <- function(input, output, session) {
     updateSelectInput(session, "mean_percent", selected = "Mean")
     updateNumericInput(session, "digits_x", value = 0)
     updateNumericInput(session, "digits_sd", value = 0)
+    updateSelectInput(session, "sd_meaning", selected = "sd_sample")
     updateNumericInput(session, "items", value = 1)
     was_set <- c(
       "Decimal mark" = !identical(input$decimal_mark, "ask"),
       "Mean or percentage?" = !identical(input$mean_percent, "Mean"),
       "Reported decimal places (mean)" = isTRUE(input$digits_x != 0),
       "Reported decimal places (SD)" = isTRUE(input$digits_sd != 0),
+      "SD reported as" = !identical(input$sd_meaning, "sd_sample"),
       "Items averaged per score" = isTRUE(input$items != 1)
     )
     if (any(was_set)) {
@@ -678,11 +728,7 @@ server <- function(input, output, session) {
   })
 
   percent <- reactive({
-    if (input$name_test == "GRIM") {
-      input$mean_percent == "Percentage"
-    } else {
-      NULL
-    }
+    input$name_test != "GRIMMER" && input$mean_percent == "Percentage"
   })
 
   # Items apply only where the sidebar shows them. A value left in the hidden
@@ -691,6 +737,13 @@ server <- function(input, output, session) {
   uses_items <- reactive({
     input$name_test == "GRIMMER" ||
       (input$name_test == "GRIM" && input$mean_percent == "Mean")
+  })
+
+  # So do the bounds. Percentages are from 0 to 100 anyway, and DEBIT is about data
+  # that are only 0 and 1.
+  uses_bounds <- reactive({
+    uses_items() &&
+      length(c(optional_col("min_col"), optional_col("max_col"))) > 0L
   })
 
   # Percentages take no items: scrutiny needs `items_averaged = 1` for them.
@@ -785,34 +838,47 @@ server <- function(input, output, session) {
       )
     ))
 
-    # Only an items column that this test uses may stop it.
-    items_col_name <- NULL
-    if (uses_items() && items_col_active()) {
-      items_col_name <- chosen_cols()$items_col
+    # Only optional columns that this test uses may stop it.
+    optional <- c(items = "items_col", minimum = "min_col", maximum = "max_col")
+    optional <- if (uses_items()) unlist(lapply(optional, optional_col))
+    for (role in names(optional)) {
+      col <- optional[[role]]
+      others <- c(
+        unlist(chosen_cols()[c("x", "sd", "n")]),
+        optional[names(optional) != role]
+      )
       # First, because a key column was renamed and would not be found.
       validate(need(
-        !items_col_name %in% unlist(chosen_cols()[c("x", "sd", "n")]),
+        !col %in% others,
         paste0(
           "ERROR: The \"",
-          items_col_name,
-          "\" column can't be the items column as well."
+          col,
+          "\" column can't be the ",
+          role,
+          " column as well."
         )
       ))
       validate(need(
-        items_col_name %in% names(df),
+        col %in% names(df),
         paste0(
-          "ERROR: Items column \"",
-          items_col_name,
+          "ERROR: ",
+          str_to_sentence(role),
+          " column \"",
+          col,
           "\" not found in the data."
         )
       ))
     }
+    items_col_name <- if ("items" %in% names(optional)) optional[["items"]]
+    bounds_cols <- unname(optional[names(optional) != "items"])
 
     # Exclude incomplete rows. A missing item count would otherwise come back as
-    # "Undecidable".
-    cols_tested <- c(required_cols, items_col_name)
+    # "Undecidable". Without a minimum or maximum, there is just no such check.
+    cols_tested <- c(required_cols, items_col_name, bounds_cols)
     as_uploaded <- named_data()[cols_tested]
-    case <- which(complete.cases(as_uploaded))
+    case <- which(complete.cases(
+      as_uploaded[c(required_cols, items_col_name)]
+    ))
     validate(need(
       length(case) > 0L,
       "ERROR: No rows have all of the required columns."
@@ -827,7 +893,9 @@ server <- function(input, output, session) {
       validate(paste("ERROR:", unclear_message(unclear)))
     }
     for (col in cols_tested) {
-      bad <- as_uploaded[[col]][is.na(tested[[col]])]
+      bad <- as_uploaded[[col]][
+        is.na(tested[[col]]) & !is.na(as_uploaded[[col]])
+      ]
       validate(need(
         length(bad) == 0L,
         paste0(
@@ -839,6 +907,34 @@ server <- function(input, output, session) {
           },
           ". Found: ",
           quote_values(bad)
+        )
+      ))
+    }
+    # The SD of a percentage can't be above 100 percentage points, either.
+    for (key in if (percent()) setdiff(required_cols, "n")) {
+      number <- as.numeric(tested[[key]])
+      bad <- as_uploaded[[key]][number < 0 | number > 100]
+      validate(need(
+        length(bad) == 0L,
+        paste(
+          if (key == "x") "ERROR: Percentages" else "ERROR: SDs of percentages",
+          "must be between 0 and 100. Found:",
+          quote_values(bad)
+        )
+      ))
+    }
+    if (length(bounds_cols) == 2L) {
+      limits <- lapply(tested[bounds_cols], as.numeric)
+      crossed <- which(limits[[1L]] > limits[[2L]])
+      validate(need(
+        length(crossed) == 0L,
+        paste(
+          "ERROR: The minimum can't be higher than the maximum. Found:",
+          quote_values(paste(
+            as_uploaded[[bounds_cols[1L]]][crossed],
+            "to",
+            as_uploaded[[bounds_cols[2L]]][crossed]
+          ))
         )
       ))
     }
@@ -877,7 +973,7 @@ server <- function(input, output, session) {
     }
     # All others are the user's own. Set aside, because scrutiny adds columns of
     # the same names, until rename_after_testing().
-    is_own <- names(df) %in% columns_of_test
+    is_own <- names(df) %in% c(columns_of_test, columns_of_app)
     names(df)[is_own] <- paste0(".", names(df)[is_own])
     if (!is.null(items)) {
       df$items_averaged <- as.integer(round(items))
@@ -938,12 +1034,21 @@ server <- function(input, output, session) {
         )
       ))
     }
+    bound <- function(key) {
+      if (uses_bounds() && !is.null(optional_col(key))) {
+        as.numeric(numbers()[[optional_col(key)]][case])
+      } else {
+        rep(NA_real_, length(case))
+      }
+    }
     list(
-      # An `sd` that GRIM doesn't test stays as uploaded, zeros and all.
+      # An `sd` that GRIM doesn't test stays as uploaded, zeros and all. `n` is a
+      # double because scrutiny multiplies it by the mean, which stopped GRIMMER
+      # beyond the integer range if the SD was 0.
       df = mutate(
         df,
         across(
-          any_of(if (input$name_test == "GRIM") "x" else c("x", "sd")),
+          any_of(c("x", "n", if (input$name_test != "GRIM") "sd")),
           as.numeric
         )
       ),
@@ -953,8 +1058,20 @@ server <- function(input, output, session) {
       } else {
         digits_declared(df$sd, input$digits_sd)
       },
+      min = bound("min_col"),
+      max = bound("max_col"),
       case = case
     )
+  })
+
+  # The same, with percentages as the proportions that DEBIT needs. GRIM converts
+  # them itself.
+  mapper_input <- reactive({
+    ti <- test_input()
+    if (input$name_test == "DEBIT" && percent()) {
+      ti <- as_proportions(ti, rounding_method(), input$sd_meaning)
+    }
+    ti
   })
 
   # How many rows the tests never saw. Silence here would understate the
@@ -1067,12 +1184,16 @@ server <- function(input, output, session) {
     # Forced here, not left as lazy arguments: evaluated inside scrutiny, a
     # validate() message is rethrown as a raw error instead of rendering.
     method <- rounding_method()
-    ti <- test_input()
+    sd_meaning <- input$sd_meaning
+    ti <- mapper_input()
     df <- ti$df
     is_percent <- percent()
 
     if (input$name_test == "DEBIT") {
-      msg_error <- "ERROR: DEBIT only works with means and SDs of binary data."
+      msg_error <- paste(
+        "ERROR: DEBIT only works with means and SDs of binary data. If these are",
+        "percentages, choose \"Percentage\" in the sidebar."
+      )
       validate(
         need(all(between(df$x, 0, 1)), msg_error),
         need(all(between(df$sd, 0, 1)), msg_error)
@@ -1094,6 +1215,7 @@ server <- function(input, output, session) {
         digits_x = ti$digits_x,
         digits_sd = ti$digits_sd,
         data_type = "integer",
+        sd_meaning = sd_meaning,
         rounding = method
       ),
       "DEBIT" = debit_map(
@@ -1101,21 +1223,49 @@ server <- function(input, output, session) {
         digits_x = ti$digits_x,
         digits_sd = ti$digits_sd,
         data_type = "integer",
+        sd_meaning = sd_meaning,
         rounding = method
       )
     )
   })
 
-  # What the results table shows: values at their tested precision, verdicts
-  # in words.
-  results_display <- reactive({
-    df <- tested_df()
-    df |>
-      mark_untestable() |>
-      format_tested_values() |>
-      rename_after_testing(percent(), case = test_input()$case) |>
-      label_consistency(untestable = is_untestable(df))
+  # One per case, or NULL if there is nothing to check
+  bounds <- reactive({
+    if (uses_bounds()) {
+      ti <- test_input()
+      check_bounds(
+        tested_df(),
+        ti$min,
+        ti$max,
+        rounding_method(),
+        input$sd_meaning
+      )
+    }
   })
+
+  # One per case
+  uninformative <- reactive({
+    is_uninformative(tested_df(), input$sd_meaning, rounding_method())
+  })
+
+  # What is shown and downloaded: values as reported, at their tested precision.
+  results_by_case <- reactive({
+    df <- tested_df()
+    df$uninformative <- uninformative()
+    df$bounds <- bounds()
+    df |>
+      relocate(
+        any_of(columns_of_app),
+        .after = any_of(c("consistency", "reason"))
+      ) |>
+      as_reported(mapper_input()$sd_in_points) |>
+      format_after_upload() |>
+      format_tested_values() |>
+      rename_after_testing(percent(), case = test_input()$case)
+  })
+
+  # On screen, with verdicts in words.
+  results_display <- reactive(label_consistency(results_by_case()))
 
   output$output_df <- DT::renderDT(long_table(results_display()))
 
@@ -1124,16 +1274,28 @@ server <- function(input, output, session) {
   df_audit <- reactive({
     df <- tested_df()
     out <- mutate(audit(df), excluded_rows = n_dropped())
-    # scrutiny's rates cover all cases. Those that can't fail are no passes, so
+    # scrutiny's rates cover all cases. Those that can't fail say nothing, so
     # they would understate how much of what was tested is inconsistent.
-    testable <- !is_untestable(df) & !is.na(df$consistency)
-    rate <- \(x) if (any(testable)) mean(x[testable]) else NA_real_
+    informative <- !uninformative() & !is.na(df$consistency)
+    rate <- \(x) if (any(informative)) mean(x[informative]) else NA_real_
     out$emp_incon <- rate(!df$consistency)
     # GRIM's summary has the count already.
     if (input$name_test == "GRIM") {
       out$exp_incon <- rate(df$exp_incon)
     } else {
-      out <- mutate(out, testable_cases = sum(testable), .after = all_cases)
+      out <- mutate(out, testable_cases = sum(informative), .after = all_cases)
+    }
+    # These were tested as proportions.
+    if (input$name_test == "DEBIT" && percent()) {
+      out <- mutate(out, across(c(mean_x, mean_sd), \(mean) mean * 100))
+    }
+    if (uses_bounds()) {
+      out <- mutate(
+        out,
+        bounds_cases = sum(!is.na(bounds())),
+        out_of_bounds = sum(bounds() != "Passed", na.rm = TRUE),
+        .before = excluded_rows
+      )
     }
     out
   })
@@ -1156,7 +1318,8 @@ server <- function(input, output, session) {
   # steps of the decimal places it was reported with.
   tested_seq_parts <- reactive({
     method <- rounding_method()
-    ti <- test_input()
+    sd_meaning <- input$sd_meaning
+    ti <- mapper_input()
     is_percent <- percent()
     steps <- seq_len(dispersion_steps())
     msg_none <- "No inconsistent cases to disperse from."
@@ -1165,7 +1328,11 @@ server <- function(input, output, session) {
 
     groups <- split(
       inconsistent,
-      paste(ti$digits_x[inconsistent], ti$digits_sd[inconsistent])
+      paste(
+        ti$digits_x[inconsistent],
+        ti$digits_sd[inconsistent],
+        ti$sd_in_points[inconsistent]
+      )
     )
     parts <- lapply(unname(groups), function(rows) {
       df <- ti$df[rows, ]
@@ -1187,6 +1354,7 @@ server <- function(input, output, session) {
           digits_sd = dp_sd,
           dispersion = steps,
           data_type = "integer",
+          sd_meaning = sd_meaning,
           rounding = method
         ),
         "DEBIT" = debit_map_seq(
@@ -1195,53 +1363,66 @@ server <- function(input, output, session) {
           digits_sd = dp_sd,
           dispersion = steps,
           data_type = "integer",
+          sd_meaning = sd_meaning,
           rounding = method
         )
       ))
       # `case` counts rows of what the mapper saw. It is left alone in
       # `out`, since `audit()` refuses edited output; `case` points it
       # back at the rows of the upload.
-      list(out = out, case = ti$case[rows[out$case]])
+      list(
+        out = out,
+        uninformative = is_uninformative(out, sd_meaning, method),
+        case = ti$case[rows[out$case]],
+        sd_in_points = ti$sd_in_points[rows[1L]]
+      )
     })
     parts <- Filter(\(part) nrow(part$out) > 0L, parts)
     validate(need(length(parts) > 0L, msg_none))
-    list(out = lapply(parts, `[[`, "out"), case = lapply(parts, `[[`, "case"))
+    list(
+      out = lapply(parts, `[[`, "out"),
+      uninformative = lapply(parts, `[[`, "uninformative"),
+      case = lapply(parts, `[[`, "case"),
+      sd_in_points = lapply(parts, `[[`, "sd_in_points")
+    )
   })
 
   # The bound table is for display and download only; the summary and plot
   # work on the parts.
   tested_df_seq <- reactive({
     parts <- tested_seq_parts()
-    out <- bind_plain(parts$out)
+    out <- bind_plain(Map(as_reported, parts$out, parts$sd_in_points))
     out$case <- unlist(parts$case)
-    arrange(out, case)
+    out$uninformative <- unlist(parts$uninformative)
+    out |>
+      relocate(uninformative, .after = consistency) |>
+      arrange(case)
   })
 
   df_audit_seq <- reactive({
     parts <- tested_seq_parts()
     cases <- unlist(lapply(parts$case, unique))
-    # An untestable value set passes whatever the values, so it is no hit. Not
-    # NA, from which audit() would conclude that the number of hits is unknown.
-    audits <- lapply(parts$out, function(part) {
-      part$consistency[is_untestable(part)] <- FALSE
+    # Where the test can't fail, a consistent value set is no hit. Not NA, from
+    # which audit() would conclude that the number of hits is unknown.
+    audits <- Map(function(part, uninformative, in_points) {
+      part$consistency[uninformative] <- FALSE
       out <- audit(part)
       # As tested: 4.1 would read as consistent, and 0.456 was shown as 0.46.
       digits <- intersect(c("digits_x", "digits_sd"), names(part))
       out[digits] <- part[rep(1L, nrow(out)), digits]
-      select(format_tested_values(out), -all_of(digits))
-    })
+      out <- format_tested_values(as_reported(out, in_points))
+      select(out, -all_of(digits))
+    }, parts$out, parts$uninformative, parts$sd_in_points)
     bind_rows(audits) |>
       mutate(case = cases, .before = 1L) |>
       arrange(case)
   })
 
   results_seq_display <- reactive({
-    df <- tested_df_seq()
-    df |>
-      mark_untestable() |>
+    tested_df_seq() |>
       format_tested_values() |>
       rename_after_testing_seq(percent()) |>
-      label_consistency(untestable = is_untestable(df))
+      label_consistency()
   })
 
   output$output_df_seq <- DT::renderDT(long_table(results_seq_display()))
@@ -1361,7 +1542,16 @@ server <- function(input, output, session) {
         test_decimal_places_mean = places(input$digits_x)
       ),
       if (input$name_test != "GRIM") {
-        list(test_decimal_places_sd = places(input$digits_sd))
+        list(
+          test_decimal_places_sd = places(input$digits_sd),
+          test_sd_meaning = input$sd_meaning
+        )
+      },
+      if (uses_bounds()) {
+        list(
+          test_minimum = optional_col("min_col") %||% "none",
+          test_maximum = optional_col("max_col") %||% "none"
+        )
       }
     )
   })
@@ -1372,9 +1562,9 @@ server <- function(input, output, session) {
   # The name of a downloaded file will be "<input file name (without
   # extension)>_<selected consistency test>.csv". For example, after
   # GRIM-testing "pigs1.csv", the downloaded file will be called
-  # "pigs1_GRIM.csv". When preparing the file itself, `rename_after_testing()`
-  # is called again because it can't be part of the definition of `tested_df()`
-  # itself without breaking compatibility with `audit()` etc.
+  # "pigs1_GRIM.csv". The file itself has `results_by_case()`: renaming can't be
+  # part of the definition of `tested_df()` itself without breaking compatibility
+  # with `audit()` etc.
 
   # Results by case:
   output$download_consistency_test <- downloadHandler(
@@ -1382,14 +1572,7 @@ server <- function(input, output, session) {
       format_download_file_name(name_input_file(), input$name_test)
     },
     content = function(file) {
-      write_download(
-        tested_df() |>
-          mark_untestable() |>
-          format_tested_values() |>
-          rename_after_testing(percent(), case = test_input()$case),
-        file,
-        test_settings()
-      )
+      write_download(results_by_case(), file, test_settings())
     }
   )
   # Summary of results by case:
@@ -1423,7 +1606,6 @@ server <- function(input, output, session) {
     content = function(file) {
       write_download(
         tested_df_seq() |>
-          mark_untestable() |>
           format_tested_values() |>
           rename_after_testing_seq(percent()),
         file,
@@ -1585,6 +1767,15 @@ server <- function(input, output, session) {
       "on GRIMMER, and",
       a("Heathers and Brown (2019)", href = "https://osf.io/5vb3u"),
       "on DEBIT.",
+      br(),
+      br(), # Newlines
+      "To check just a few values, the",
+      a(
+        "INSPECT-SR Consistency Tester",
+        href = "https://errors.shinyapps.io/inspect-sr-means-variances/"
+      ),
+      "is the simple option: type them in instead of uploading a file. It can",
+      "also recalculate the p-values of t-tests.",
       br(),
       br(), # Newlines
       "Hosting provided by",
