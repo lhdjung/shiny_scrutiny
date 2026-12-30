@@ -300,7 +300,8 @@ ui <- page_navbar(
     card(
       card_header_help(
         "Summary of results by case",
-        "Simple summaries of testing your data."
+        "Simple summaries of testing your data. The rates only cover testable \
+        cases: those with too large a sample would pass anyway."
       ),
       styled_table_div("output_df_audit"),
       full_screen = TRUE
@@ -1062,10 +1063,16 @@ server <- function(input, output, session) {
   df_audit <- reactive({
     df <- tested_df()
     out <- mutate(audit(df), excluded_rows = n_dropped())
-    # GRIM's summary has this count already.
-    if (input$name_test == "GRIMMER") {
-      n_testable <- sum(!is_untestable(df))
-      out <- mutate(out, testable_cases = n_testable, .after = all_cases)
+    # scrutiny's rates cover all cases. Those that can't fail are no passes, so
+    # they would understate how much of what was tested is inconsistent.
+    testable <- !is_untestable(df) & !is.na(df$consistency)
+    rate <- \(x) if (any(testable)) mean(x[testable]) else NA_real_
+    out$emp_incon <- rate(!df$consistency)
+    # GRIM's summary has the count already.
+    if (input$name_test == "GRIM") {
+      out$exp_incon <- rate(df$exp_incon)
+    } else if (input$name_test == "GRIMMER") {
+      out <- mutate(out, testable_cases = sum(testable), .after = all_cases)
     }
     out
   })

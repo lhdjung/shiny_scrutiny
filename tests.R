@@ -672,12 +672,21 @@ testServer(shinyAppFile("app.R"), {
     )
   )
 
+  # One of two rows is testable, and it fails: a rate of 1, not 0.5.
+  check("untestable rows don't count as passes in the summary", {
+    df_audit()$testable_cases == 1L &&
+      df_audit()$emp_incon == 1 &&
+      df_audit()$exp_incon == 0.75 &&
+      all.equal(df_audit()$ratio, 1 / 0.75)
+  })
+
   all_big <- csv(c("x,n", "4.2,1000"))
   do.call(session$setInputs, modifyList(base, list(input_df = upload(all_big))))
   check(
     "without testable rows, the sequences don't call them consistent",
     fail_msg(tested_df_seq()) == "No inconsistent cases to disperse from."
   )
+  check("...and the summary has no rate", is.na(df_audit()$emp_incon))
 
   # Sequences step at each row's own precision, not the finest in the data.
   steps <- csv(c("x,n", "4.10,25", "4.5,3"))
@@ -1150,6 +1159,7 @@ testServer(shinyAppFile("app.R"), {
     "an untestable GRIMMER row is labelled, counted, and downloaded as NA",
     startsWith(results_display()$Consistency[1], "Not testable") &&
       df_audit()$testable_cases == 1L &&
+      df_audit()$emp_incon == 1 &&
       identical(
         read.csv(output$download_consistency_test)$consistency,
         c(NA, FALSE)

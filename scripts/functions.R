@@ -93,7 +93,7 @@ rename_after_audit <- function(df, percent) {
     "All cases" = "all_cases",
     "Testable cases" = "testable_cases",
     "Inconsistent cases" = "incon_cases",
-    "Inconsistency rate" = "emp_incon",
+    "Inconsistency rate (testable cases)" = "emp_incon",
     "Failed GRIM" = "fail_grim",
     "Failed GRIMMER (test 1)" = "fail_test1",
     "Failed GRIMMER (test 3)" = "fail_test3",
@@ -102,7 +102,11 @@ rename_after_audit <- function(df, percent) {
     "Distinct sample sizes" = "distinct_n",
     "Rows excluded (missing values)" = "excluded_rows"
   )
-  cols[paste("Expected inconsistency rate for random", values)] <- "exp_incon"
+  cols[paste0(
+    "Expected inconsistency rate for random ",
+    values,
+    " (testable cases)"
+  )] <- "exp_incon"
   cols["Inconsistency rate / expected rate"] <- "ratio"
   rename(df, any_of(cols))
 }
