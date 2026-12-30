@@ -645,11 +645,32 @@ server <- function(input, output, session) {
   })
 
   # A new upload means the user wants to see it, not the example data, which
-  # would otherwise keep silently taking precedence. A decimal mark chosen for
-  # the last file says nothing about this one.
+  # would otherwise keep silently taking precedence. Settings that describe the
+  # last file say nothing about this one: zeros restored for the old means would
+  # flag correct new ones, and too many items clear real inconsistencies.
   observeEvent(input$input_df, {
     updateCheckboxInput(session, "use_example_data_pigs5", value = FALSE)
     updateSelectInput(session, "decimal_mark", selected = "Detect")
+    updateNumericInput(session, "digits_x", value = 0)
+    updateNumericInput(session, "digits_sd", value = 0)
+    updateNumericInput(session, "items", value = 1)
+    was_set <- c(
+      "Decimal mark" = !identical(input$decimal_mark, "Detect"),
+      "Restore decimal zeros (mean)" = isTRUE(input$digits_x != 0),
+      "Restore decimal zeros (SD)" = isTRUE(input$digits_sd != 0),
+      "Items averaged per score" = isTRUE(input$items != 1)
+    )
+    if (any(was_set)) {
+      showNotification(
+        paste0(
+          "Reset for the new file: ",
+          paste0("\"", names(which(was_set)), "\"", collapse = ", "),
+          ". Set again if needed."
+        ),
+        type = "warning",
+        duration = 15
+      )
+    }
   })
 
   name_input_file <- reactive({

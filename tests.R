@@ -1191,6 +1191,9 @@ testServer(shinyAppFile("app.R"), session = browser_session, {
   }
   answer <- function() {
     values <- lapply(as.list(sent), `[[`, "value")
+    # Sent as text, but the browser returns numbers.
+    is_num <- names(values) %in% c("digits_x", "digits_sd", "items")
+    values[is_num] <- lapply(values[is_num], as.numeric)
     rm(list = names(values), envir = sent)
     do.call(session$setInputs, values)
   }
@@ -1224,7 +1227,13 @@ testServer(shinyAppFile("app.R"), session = browser_session, {
   )
 
   # The next file may lack the chosen columns, or have them again.
-  session$setInputs(use_example_data_pigs5 = TRUE, decimal_mark = "Comma")
+  session$setInputs(
+    use_example_data_pigs5 = TRUE,
+    decimal_mark = "Comma",
+    digits_x = 3,
+    digits_sd = 2,
+    items = 4
+  )
   session$setInputs(input_df = upload(csv(c("x,sd,n,k", "4.50,1.20,25,1"))))
   answer()
   check(
@@ -1234,6 +1243,11 @@ testServer(shinyAppFile("app.R"), session = browser_session, {
       identical(tested_df()$x, 4.5)
   )
   check("...and forgets the decimal mark", input$decimal_mark == "Detect")
+  # Three restored zeros would flag a correct 4.1, and four items clear errors.
+  check(
+    "...as well as restored zeros and items per score",
+    input$digits_x == 0 && input$digits_sd == 0 && input$items == 1
+  )
 })
 
 cat("\nAll checks passed.\n")
