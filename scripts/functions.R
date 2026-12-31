@@ -1,8 +1,9 @@
 # General helpers ---------------------------------------------------------
 
-# Shown in the title and recorded in downloads. Raise it with every change that
-# can alter a verdict.
-app_version <- "0.4.3"
+# Shown in the title and recorded in downloads. The last deployed version plus
+# .9000 while in development. Only a deployment gets a new number; until then,
+# changes go into one "in development" entry in NEWS.md.
+app_version <- "0.3.0.9000"
 
 # Consistency testing -----------------------------------------------------
 
@@ -64,8 +65,9 @@ result_labels <- function(percent) {
 # user's other columns can clash with a label, such as "N" with `n`.
 rename_after_testing <- function(df, percent, case = NULL) {
   df$data_type <- NULL
-  # An uploaded one is worth keeping. It was set aside before testing.
-  names(df)[names(df) == ".data_type"] <- "data_type"
+  # Uploaded ones are worth keeping. They were set aside before testing.
+  is_own <- names(df) %in% paste0(".", c(columns_of_test, columns_of_app))
+  names(df)[is_own] <- str_remove(names(df)[is_own], "^\\.")
   if (!is.null(case)) {
     df <- as_tibble(c(list(case = case), as.list(df)), .name_repair = "minimal")
   }
@@ -91,19 +93,30 @@ rename_after_audit <- function(df, percent) {
   values <- if (isTRUE(percent)) "percentages" else "means"
   cols <- c(
     "All cases" = "all_cases",
-    "Testable cases" = "testable_cases",
+    "Informative cases" = "testable_cases",
     "Inconsistent cases" = "incon_cases",
-    "Inconsistency rate" = "emp_incon",
+    "Inconsistency rate (informative cases)" = "emp_incon",
     "Failed GRIM" = "fail_grim",
     "Failed GRIMMER (test 1)" = "fail_test1",
     "Failed GRIMMER (test 3)" = "fail_test3",
-    "Mean of means" = "mean_x",
-    "Mean of SDs" = "mean_sd",
+    "Cases checked against bounds" = "bounds_cases",
+    "Cases out of bounds" = "out_of_bounds",
     "Distinct sample sizes" = "distinct_n",
-    "Rows excluded (missing values)" = "excluded_rows"
+    "Rows excluded (missing values)" = "excluded_rows",
+    "Rows excluded (could not be tested)" = "refused_rows"
   )
-  cols[paste("Expected inconsistency rate for random", values)] <- "exp_incon"
+  cols[paste0(
+    "Expected inconsistency rate for random ",
+    values,
+    " (informative cases)"
+  )] <- "exp_incon"
   cols["Inconsistency rate / expected rate"] <- "ratio"
+  cols[paste("Mean of", values)] <- "mean_x"
+  # DEBIT's SDs may be on two scales, so their mean is on one.
+  cols[paste0(
+    "Mean of SDs",
+    if (isTRUE(percent)) " (percentage points)"
+  )] <- "mean_sd"
   rename(df, any_of(cols))
 }
 
@@ -225,49 +238,415 @@ card_header_help <- function(title, help) {
 
 # On screen, a verdict reads better as a word than as TRUE / FALSE. Downloads
 # keep the logical column for analysis.
-label_consistency <- function(df, untestable = FALSE) {
+label_consistency <- function(df) {
   df$Consistency <- if_else(
     df$Consistency,
     "Consistent",
     "Inconsistent",
     missing = "Undecidable"
   )
-  df$Consistency[which(untestable)] <- "Not testable (sample too large)"
+  # The summary of dispersed sequences has no such column.
+  df$Consistency[df[["Uninformative"]] %in% TRUE] <- "Consistent (uninformative)"
+  df$Uninformative <- NULL
   df
 }
 
-# Rows that pass because the sample is too large for the test to fail them.
-# GRIM: once `n` reaches 10 ^ digits, every mean is attainable, and the expected
-# inconsistency rate is 0. GRIMMER: the SD's rounding range must also span two
-# consecutive sums of squares, so that one of them has the right parity whatever
-# the SD. Then, only an SD too small for its mean still fails, and such a row
-# keeps its verdict. The range is that of the rounding method with the narrowest
-# one. Below n = 5, scrutiny runs a further check, so those rows are never
-# exempt. DEBIT has no such limit.
-is_untestable <- function(df) {
+# Tests all rows of `input`, which is test_input() or a part of it. `textbook` says
+# which standard errors only pass by the textbook formula. NULL if it wasn't tried.
+test_rows <- function(input, name_test, percent, sd_meaning, rounding) {
+  if (name_test == "DEBIT" && percent) {
+    input <- as_proportions(input, rounding, sd_meaning)
+  }
+  out <- switch(
+    name_test,
+    "GRIM" = grim_map(
+      input$df,
+      digits_x = input$digits_x,
+      data_type = "integer",
+      x_meaning = if (percent) "percentage" else "mean",
+      rounding = rounding
+    ),
+    "GRIMMER" = grimmer_map(
+      input$df,
+      digits_x = input$digits_x,
+      digits_sd = input$digits_sd,
+      data_type = "integer",
+      sd_meaning = sd_meaning,
+      rounding = rounding
+    ),
+    "DEBIT" = debit_map(
+      input$df,
+      digits_x = input$digits_x,
+      digits_sd = input$digits_sd,
+      data_type = "integer",
+      sd_meaning = sd_meaning,
+      rounding = rounding
+    )
+  )
+  textbook <- if (name_test == "DEBIT" && sd_meaning == "se") {
+    fits_textbook_se(out, rounding)
+  }
+  if (!is.null(textbook)) {
+    out$consistency <- out$consistency | textbook
+  }
+  list(
+    input = input,
+    out = out,
+    textbook = textbook,
+    uninformative = is_uninformative(out, sd_meaning, rounding)
+  )
+}
+
+input_rows <- function(input, rows) {
+  lapply(input, \(x) if (is.data.frame(x)) x[rows, ] else x[rows])
+}
+
+# Applies `test` to all `rows` that scrutiny doesn't refuse. It refuses, for example,
+# numbers that are too large for an exact test, and a single one would stop the test
+# of all others. `result` is NULL if none is left.
+test_accepted <- function(rows, test) {
+  result <- tryCatch(test(rows), error = \(e) NULL)
+  refused <- tibble(row = integer(0L), reason = character(0L))
+  if (is.null(result)) {
+    refused <- tibble(row = rows, reason = why_refused(rows, test))
+    refused <- filter(refused, !is.na(reason))
+    accepted <- setdiff(rows, refused$row)
+    result <- if (length(accepted) > 0L) test(accepted)
+  }
+  list(result = result, refused = refused)
+}
+
+# The first line of scrutiny's error for each row, or NA if there is none. The error
+# for many rows only names the first one, so those are tried in smaller groups.
+# ponytail: each error takes about 0.04 s, so thousands of refused rows take minutes.
+why_refused <- function(rows, test) {
+  reason <- tryCatch(
+    {
+      test(rows)
+      NA_character_
+    },
+    error = \(e) str_extract(conditionMessage(e), "^.*")
+  )
+  if (is.na(reason) || length(rows) == 1L) {
+    return(rep(reason, length(rows)))
+  }
+  size <- if (length(rows) > 50L) 50L else 1L
+  groups <- split(rows, (seq_along(rows) - 1L) %/% size)
+  unlist(lapply(groups, why_refused, test), use.names = FALSE)
+}
+
+# For a message, such as "case 3, 7 (n is too large for GRIMMER)"
+name_refused <- function(case, reason) {
+  cases <- vapply(split(case, reason), FUN.VALUE = "", \(case) {
+    toString(c(head(case, 10L), if (length(case) > 10L) "..."))
+  })
+  reasons <- str_remove_all(names(cases), "`|\\.$")
+  paste0("case ", cases, " (", reasons, ")", collapse = ", ")
+}
+
+refused_seq_message <- function(refused) {
+  paste0(
+    "There are no dispersed sequences for ",
+    name_refused(refused$case, refused$reason),
+    "."
+  )
+}
+
+# A test is uninformative for a row if and only if it can't fail: everything with
+# this sample size, these items, and these decimal places would pass. DEBIT never
+# is, because an SD can always be too large.
+is_uninformative <- function(df, sd_meaning, rounding) {
+  # GRIM: the share of means that fail
   if ("exp_incon" %in% names(df)) {
     return(df$exp_incon %in% 0)
   }
   if (!all(c("items_averaged", "digits_sd") %in% names(df))) {
     return(rep(FALSE, nrow(df)))
   }
-  unit <- 10^-df$digits_sd
-  width <- (df$n - 1) * df$items_averaged^2 * unit * (2 * df$sd - unit)
-  df$consistency %in%
-    TRUE &
-    df$n >= 5 &
-    df$n * df$items_averaged >= 10^df$digits_x &
-    width > 2
+  key <- paste(df$n, df$items_averaged, df$digits_x, df$digits_sd)
+  once <- df[!duplicated(key), ]
+  out <- grimmer_uninformative(
+    once$n,
+    once$items_averaged,
+    once$digits_x,
+    once$digits_sd,
+    sd_meaning,
+    rounding
+  )
+  # A negative SD fails even there.
+  out[match(key, unique(key))] & !df$consistency %in% FALSE
 }
 
-# The verdict on an untestable row is NA: TRUE would read as a pass.
-mark_untestable <- function(df) {
-  untestable <- is_untestable(df)
-  df$consistency[untestable] <- NA
-  if ("reason" %in% names(df)) {
-    df$reason[untestable] <- "Sample too large"
+# Can no mean and no SD with these decimal places fail GRIMMER? Found by testing them.
+# Whole steps in the mean change nothing, so one from 0 to 1 is enough. An SD of
+# more than `last` steps in its last decimal place always passes if 0 does: its
+# rounding range, narrowest if SDs are rounded up, then spans two consecutive sums
+# of squares of the right parity (`unit` is the sum of squares at one step). Below
+# n = 5, not all of these sums are possible, so this would prove nothing.
+grimmer_uninformative <- function(
+  n,
+  items,
+  digits_x,
+  digits_sd,
+  sd_meaning,
+  rounding
+) {
+  # As a double, because (n - 1) * n exceeds the integer range from n = 46342 on.
+  n <- as.numeric(n)
+  per_var <- switch(
+    sd_meaning,
+    sd_sample = n - 1,
+    sd_pop = n,
+    sd_sample_or_pop = n,
+    se = (n - 1) * n
+  )
+  unit <- per_var * items^2 / 100^digits_sd
+  last <- pmin(ceiling(1 / unit) + 1, 15)
+  passes <- function(i, x, sd) {
+    out <- grimmer_map(
+      tibble(
+        x = x / 10^digits_x[i],
+        sd = sd / 10^digits_sd[i],
+        n = n[i],
+        items_averaged = items[i]
+      ),
+      digits_x = digits_x[i],
+      digits_sd = digits_sd[i],
+      data_type = "integer",
+      sd_meaning = sd_meaning,
+      rounding = rounding
+    )
+    out$consistency %in% TRUE
   }
+  # Below half of 10^digits_x, some means are impossible with any rounding method.
+  # This also keeps the search small: means with 5 decimal places, where it would
+  # take a minute, need n * items >= 50,000.
+  rows <- which(n >= 5 & 2 * n * items >= 10^digits_x)
+  # Most others are settled by an SD of 0 with one of the hardest means for it.
+  if (length(rows) > 0L) {
+    rows <- rows[passes(rows, ceiling(10^digits_x[rows] / 2 / items[rows]), 0)]
+  }
+  all_pass <- vapply(rows, FUN.VALUE = TRUE, \(i) {
+    grid <- expand.grid(x = seq_len(10^digits_x[i]), sd = 0:last[i])
+    all(passes(rep(i, nrow(grid)), grid$x, grid$sd))
+  })
+  seq_along(n) %in% rows[all_pass]
+}
+
+# Largest possible sample SD of n scores, each the mean of `items` whole numbers
+# in [mn, mx], if the mean of the scores lies in [lo, hi]. This is below the
+# Bhatia–Davis bound unless every score can sit at mn or mx: five whole numbers
+# from 1 to 5 with mean 3 reach 2.00, not 2.24. Inf if it can't be worked out.
+whole_number_sd_max <- function(lo, hi, mn, mx, n, items) {
+  # In steps of 1 / items above mn, each score is a whole number from 0 to `w`,
+  # and the scores add up to a whole number from `from` to `to`. `eps` absorbs
+  # floating-point error, which grows with the numbers.
+  w <- (mx - mn) * items
+  eps <- 1e-6 + 1e-15 * (abs(mn) + abs(mx)) * items * n
+  from <- ceiling((lo - mn) * items * n - eps)
+  to <- floor((hi - mn) * items * n + eps)
+  # For a given sum, the SD is largest with as many scores as possible at `w`,
+  # one taking what is left, and all others at 0. Turning the scale around doesn't
+  # change the SD. Without this, a mean close to a large maximum would give a small
+  # difference between two huge, inexact numbers.
+  sum_sq_dev <- function(total) {
+    small <- pmin(total, n * w - total)
+    dev <- small %/% w * w^2 + (small %% w)^2 - small^2 / n
+    if_else(total >= from & total <= to, dev, 0)
+  }
+  # Between two multiples of `w`, this is lowest somewhere inside, so the best sum
+  # is one of the ends or one of the multiples closest to the middle of the scale.
+  mid <- pmin(pmax(n * w / 2, from), to)
+  best <- pmax(
+    sum_sq_dev(from),
+    sum_sq_dev(to),
+    sum_sq_dev(floor(mid / w) * w),
+    sum_sq_dev(ceiling(mid / w) * w),
+    0
+  )
+  is_known <- mn == round(mn) & mx == round(mx) & w >= 1 & from <= to
+  if_else(is_known, sqrt(best / (n - 1)) / items, Inf)
+}
+
+# Can data from `mn` to `mx` have this mean and, for GRIMMER, this SD? Says "Passed"
+# or why not. NA without a minimum and maximum; one alone only limits the mean.
+# Reported values are rounded, so this only flags what nothing in their rounding
+# ranges allows. `eps` absorbs floating-point error at the ends of these.
+check_bounds <- function(df, mn, mx, rounding, sd_meaning) {
+  eps <- sqrt(.Machine$double.eps)
+  x <- roundwork::unround(df$x, rounding, digits = df$digits_x)
+  lo <- pmax(x$lower, mn, na.rm = TRUE)
+  hi <- pmin(x$upper, mx, na.rm = TRUE)
+  out <- if_else(lo > hi + eps, "Mean out of bounds", "Passed")
+  out[is.na(mn) & is.na(mx)] <- NA
+  if (!"digits_sd" %in% names(df)) {
+    return(out)
+  }
+  n <- as.numeric(df$n)
+  # Bhatia–Davis upper bound on the variance for data in [mn, mx] with mean m:
+  # (mx - m) * (m - mn), times n / (n - 1) for a sample. It is largest at the
+  # middle of the scale, so take the possible mean closest to that.
+  m <- pmin(pmax((mn + mx) / 2, lo), hi)
+  sd_max <- pmin(
+    sqrt(pmax((mx - m) * (m - mn), 0) * n / (n - 1)),
+    whole_number_sd_max(lo, hi, mn, mx, n, df$items_averaged)
+  )
+  # That is a sample SD. If GRIMMER only passed the SD as a population SD, it must
+  # be within bounds as one: it can't be a different kind of SD in each test.
+  only_pop <- endsWith(df$reason, "(population SD)") %in% TRUE
+  sd_max <- case_when(
+    sd_meaning == "se" ~ sd_max / sqrt(n),
+    sd_meaning == "sd_pop" | only_pop ~ sd_max * sqrt((n - 1) / n),
+    .default = sd_max
+  )
+  sd_lower <- roundwork::unround(df$sd, rounding, digits = df$digits_sd)$lower
+  too_high <- out %in% "Passed" & n >= 2 & (sd_lower > sd_max + eps) %in% TRUE
+  out[too_high] <- "SD too high"
+  out[too_high & only_pop] <- "SD too high as a population SD"
+  out
+}
+
+# Which failed cases in `df`, from debit_map(), fit the textbook standard error of a
+# proportion, sqrt(p * (1 - p) / n)? DEBIT itself only knows the slightly higher one
+# of a sample SD. The proportion must be a count k divided by n.
+fits_textbook_se <- function(df, rounding) {
+  n <- as.numeric(df$n)
+  x <- roundwork::unround(df$x, rounding, digits = df$digits_x)
+  se <- roundwork::unround(df$sd, rounding, digits = df$digits_sd)
+  # The counts from `from` to `to` give the reported proportion. `eps` absorbs
+  # floating-point error at the ends, which may or may not belong to the range.
+  eps <- 1e-6
+  from <- if_else(
+    x$incl_lower,
+    ceiling(x$lower * n - eps),
+    floor(x$lower * n + eps) + 1
+  )
+  to <- if_else(
+    x$incl_upper,
+    floor(x$upper * n + eps),
+    ceiling(x$upper * n - eps) - 1
+  )
+  from <- pmax(from, 0)
+  to <- pmin(to, n)
+  fits <- function(k) {
+    k <- pmin(pmax(k, from), to)
+    value <- sqrt(k * (n - k) / n) / n
+    eps <- 1e-12
+    from <= to &
+      value >= se$lower - if_else(se$incl_lower, eps, -eps) &
+      value <= se$upper + if_else(se$incl_upper, eps, -eps)
+  }
+  # The standard error is highest at n / 2 and falls evenly on both sides. So if any
+  # count fits, one of these does: the first on each side to reach the lower end of
+  # the reported value's range, or a neighbor, or the closest one between `from` and
+  # `to`. If none can reach it, n / 2 won't fit, either.
+  first <- ceiling(
+    n / 2 - sqrt(pmax(n^2 / 4 - pmax(se$lower, 0)^2 * n^3, 0))
+  )
+  any_fits <- lapply(-1:1, \(i) fits(first + i) | fits(n - first - i))
+  Reduce(`|`, any_fits) %in% TRUE & df$consistency %in% FALSE
+}
+
+# DEBIT works on proportions: 45.5% is 0.455, with two more decimal places. The SD
+# of a percentage may be reported on either scale, as 0.51 or 51.0. It is in
+# percentage points if it is above 1 or has no decimals: read as proportions, "0"
+# and "1" would cover almost every SD that yes/no data can have. Any other is a
+# proportion unless it only fits in percentage points. `input` is test_input().
+as_proportions <- function(input, rounding, sd_meaning) {
+  digits_x <- input$digits_x + 2L
+  digits_points <- input$digits_sd + 2L
+  df <- input$df
+  df$x <- round(df$x / 100, digits_x)
+  points <- mutate(df, sd = round(sd / 100, digits_points))
+  in_points <- input$digits_sd == 0L | df$sd > 1
+  either <- which(!in_points)
+  if (length(either) > 0L) {
+    tested <- test_rows(
+      list(
+        df = points[either, c("x", "sd", "n")],
+        digits_x = digits_x[either],
+        digits_sd = digits_points[either]
+      ),
+      "DEBIT",
+      percent = FALSE,
+      sd_meaning,
+      rounding
+    )
+    in_points[either] <- tested$out$consistency %in% TRUE
+  }
+  df$sd <- if_else(in_points, points$sd, df$sd)
+  input$df <- df
+  input$digits_x <- digits_x
+  input$digits_sd <- if_else(in_points, digits_points, input$digits_sd)
+  input$sd_in_points <- in_points
+  input
+}
+
+# Back to percentages and SDs as reported, for display. `sd_in_points` is from
+# as_proportions(), and NULL if that wasn't needed.
+as_reported <- function(df, sd_in_points) {
+  if (is.null(sd_in_points)) {
+    return(df)
+  }
+  df$x <- df$x * 100
+  df$digits_x <- df$digits_x - 2L
+  df$sd <- df$sd * if_else(sd_in_points, 100, 1)
+  df$digits_sd <- df$digits_sd - if_else(sd_in_points, 2L, 0L)
   df
+}
+
+# Why did a case pass or fail? In paragraphs. `tested` is from test_rows().
+explain_case <- function(tested, row) {
+  # scrutiny adds a column of this name.
+  case <- tested$out[row, names(tested$out) != "explanation"]
+  in_points <- tested$input$sd_in_points[row]
+  if (!is.null(in_points)) {
+    reported <- format_tested_values(as_reported(case, in_points))
+    proportions <- format_tested_values(case)
+    intro <- paste0(
+      "DEBIT works with proportions, so ",
+      reported$x,
+      "% is ",
+      proportions$x,
+      " here. The SD of ",
+      reported$sd,
+      if (in_points) {
+        paste0(" is ", proportions$sd, ".")
+      } else {
+        " is read as a proportion, too: it doesn't fit in percentage points."
+      }
+    )
+  } else {
+    intro <- NULL
+  }
+  formula <- "sqrt(p * (1 \u2013 p) / N)"
+  # scrutiny would explain why such a case fails.
+  if (isTRUE(tested$textbook[row])) {
+    return(c(
+      intro,
+      paste0(
+        "This is consistent with the textbook standard error of a proportion, ",
+        formula,
+        ". It doesn't fit the sample SD divided by the square root of N, but ",
+        "either is accepted."
+      )
+    ))
+  }
+  # Without the first paragraph, which lists the arguments, and the last, which
+  # repeats the verdict.
+  explanation <- tryCatch(
+    str_split_1(explain_map(case)$explanation, "\n\n") |>
+      head(-1L) |>
+      tail(-1L),
+    error = \(e) "There is no explanation for this case."
+  )
+  c(
+    intro,
+    explanation,
+    if (isFALSE(tested$textbook[row]) && case$consistency %in% FALSE) {
+      paste0("The textbook standard error, ", formula, ", doesn't fit, either.")
+    }
+  )
 }
 
 # grim_plot_grid() draws one precision per raster and errors on a mix. DEBIT's plot
@@ -295,7 +674,8 @@ quote_values <- function(values) {
 # A download that hits a validate() message would otherwise just fail in the
 # browser, without saying why. `df` is forced here so that its error is caught.
 # `settings` and the versions are recorded as columns: without them, a verdict
-# can't be reproduced from the file.
+# can't be reproduced from the file. write_excel_csv() adds the byte order mark
+# without which Excel on Windows garbles umlauts.
 write_download <- function(df, file, settings = list()) {
   df <- tryCatch(df, error = function(e) {
     msg <- conditionMessage(e)
@@ -312,7 +692,7 @@ write_download <- function(df, file, settings = list()) {
       scrutiny_app_version = .env$app_version,
       scrutiny_version = as.character(utils::packageVersion("scrutiny"))
     ) |>
-    write_csv(file)
+    write_excel_csv(file, quote = "needed")
 }
 
 # Tables that grow with the upload are paged on the server, so the browser only
@@ -320,17 +700,17 @@ write_download <- function(df, file, settings = list()) {
 # Short ones look as before, without search box and pager. Numbers kept as text
 # for their trailing zeros would sort as text, 10.92 before 4.10. As a factor,
 # they sort by its levels.
-long_table <- function(df, rownames = FALSE) {
+long_table <- function(df, rownames = FALSE, selection = "none") {
   is_number_text <- function(col) {
-    is.character(col) &&
-      !anyNA(suppressWarnings(as.numeric(col[!is.na(col)])))
+    is.character(col) && !anyNA(number_text(col[!is.na(col)], "."))
   }
   sort_by_value <- function(col) {
-    factor(col, levels = unique(col[order(as.numeric(col))]))
+    factor(col, levels = unique(col[order(as.numeric(number_text(col, ".")))]))
   }
   DT::datatable(
     mutate(df, across(where(is_number_text), sort_by_value)),
     rownames = rownames,
+    selection = selection,
     options = list(
       pageLength = 25L,
       order = list(),
@@ -356,82 +736,194 @@ styled_table_div <- function(output_id) {
 }
 
 
+# Reading numbers ---------------------------------------------------------
+
+# A string only counts as a number if there is no doubt which one it denotes. The
+# other values and the column separator are no evidence. Either the string is
+# clear by itself, like "4.10" or "1.234,5", or the user has to choose the decimal
+# mark. Only the means and SDs in the app's own downloads are known to have
+# points. A raised point, as in The Lancet ("5·23"), is always a decimal point.
+# Anything else is text and stays as uploaded: "1,2,3", "5'11", "1 200", "45%".
+raised_point <- "[\u00b7\u2219\u22c5]"
+
+# Copied from an article or a website, a cell can have Unicode spaces around it and
+# invisible characters in it. Those have no meaning in a number. A soft hyphen
+# (U+00AD) may have one, because some PDFs use it as a minus sign, so it is left in.
+strip_invisible <- function(values) {
+  str_trim(str_remove_all(values, "[\u200b-\u200f\u2060\ufeff]"))
+}
+
+# A number as R writes it, for `mark` "." or ",". Returned as text, because a
+# double loses trailing zeros. NA if the string is no number in that notation.
+# Thousands separators only count in full groups of three. "001" is an ID, and so
+# is anything with more than 15 digits, which a double can't hold. `[0-9]`,
+# because `\\d` also matches the digits of other scripts.
+number_text <- function(values, mark) {
+  is_raised <- str_detect(values, raised_point) %in% TRUE
+  if (mark == ",") {
+    values[!is_raised] <- chartr(".,", ",.", values[!is_raised])
+  }
+  values <- values |>
+    str_replace_all(raised_point, ".") |>
+    plain_minus()
+  grouped <- "^[-+]?[1-9][0-9]{0,2}(,[0-9]{3})+(\\.[0-9]+)?$"
+  grouped <- str_detect(values, grouped) %in% TRUE
+  values[grouped] <- str_remove_all(values[grouped], ",")
+  plain <- paste0(
+    "^[-+]?((0|[1-9][0-9]{0,14})(\\.[0-9]+)?|\\.[0-9]+)",
+    "([eE][-+]?[0-9]{1,2})?$"
+  )
+  values[!str_detect(values, plain) %in% TRUE] <- NA
+  values
+}
+
+# Typeset articles have a minus sign, a Unicode hyphen, or an en dash before a
+# negative number.
+plain_minus <- function(values) {
+  str_replace(values, "^[\u2212\u2010\u2011\u2013]", "-")
+}
+
+# Would a string be a number if only the decimal mark were known? Not if it is one
+# already, like "4.10", unless it can also be read differently, like "1.200". Nor
+# if it has both marks: "1,234.5" and "1.234,5" can each be read in one way only.
+is_unclear <- function(values) {
+  point <- number_text(values, ".")
+  comma <- number_text(values, ",")
+  has_both <- str_detect(values, "\\.") & str_detect(values, ",")
+  is_clear <- has_both |
+    str_detect(values, raised_point) |
+    (point == plain_minus(values) & (is.na(comma) | comma == point))
+  (!is.na(point) | !is.na(comma)) & !is_clear %in% TRUE
+}
+
+# `mark` is the user's choice: ".", ",", or "ask". Unclear strings are NA until
+# the user has chosen.
+read_numbers <- function(values, mark) {
+  if (mark != "ask") {
+    return(number_text(values, mark))
+  }
+  numbers <- coalesce(number_text(values, "."), number_text(values, ","))
+  replace(numbers, is_unclear(values), NA)
+}
+
+# The strings in a data frame that the user must decide about. `marks` is one for
+# all columns or one for each.
+find_unclear <- function(df, marks) {
+  unclear <- Map(
+    \(col, mark) if (mark == "ask") col[is_unclear(col)],
+    df,
+    marks
+  )
+  unlist(unclear, use.names = FALSE)
+}
+
+# Those that the user's choice decided: the other mark makes them another number.
+find_decided <- function(df, mark) {
+  if (mark == "ask") {
+    return(character(0L))
+  }
+  text <- unlist(df, use.names = FALSE)
+  text[(number_text(text, ".") != number_text(text, ",")) %in% TRUE]
+}
+
+# The app writes the means and SDs that it tested with a decimal point, and their
+# decimal places next to them. A comma shows that other software has saved the
+# file since, so that the point can't be relied on.
+is_written_by_app <- function(df) {
+  if (!"scrutiny_app_version" %in% names(df)) {
+    return(rep(FALSE, ncol(df)))
+  }
+  has_comma <- vapply(df, \(col) any(str_detect(col, ","), na.rm = TRUE), TRUE)
+  paste0("decimal_places_", names(df)) %in% names(df) & !has_comma
+}
+
+# Those that would be numbers with the other decimal mark, not the chosen one.
+# `numbers` is from read_numbers(), by column.
+find_misfits <- function(df, numbers, mark) {
+  if (mark == "ask") {
+    return(character(0L))
+  }
+  text <- unlist(
+    Map(\(col, number) col[is.na(number)], df, numbers),
+    use.names = FALSE
+  )
+  text[!is.na(number_text(text, if (mark == ".") "," else "."))]
+}
+
+name_mark <- function(mark) {
+  if (mark == ".") "a decimal point" else "a decimal comma"
+}
+
+# What a string is with this decimal mark, for a message
+spell_reading <- function(value, mark) {
+  number <- as.numeric(number_text(value, mark))
+  # Not 1e+05
+  if (is.na(number)) {
+    "not a number"
+  } else {
+    format(number, scientific = FALSE, digits = 15L)
+  }
+}
+
+unclear_message <- function(values) {
+  example <- values[1L]
+  paste0(
+    "It is unclear which numbers these are: ",
+    quote_values(values),
+    ". With a decimal point, \"",
+    example,
+    "\" is ",
+    spell_reading(example, "."),
+    ". With a decimal comma, it is ",
+    spell_reading(example, ","),
+    ". Choose the decimal mark on the \"Data upload\" page."
+  )
+}
+
+# A wrong choice can make 3456 of 3.456, which passes any test.
+decided_message <- function(values, mark) {
+  paste0(
+    "Read with ",
+    name_mark(mark),
+    ", as chosen: \"",
+    values[1L],
+    "\" is ",
+    spell_reading(values[1L], mark),
+    ". If this is wrong, change the decimal mark."
+  )
+}
+
+misfit_message <- function(values, mark) {
+  paste0(
+    "Not numbers with ",
+    name_mark(mark),
+    ", so they are left as text: ",
+    quote_values(values),
+    "."
+  )
+}
+
+# One spelling per number, so that 5.30 and 5.3 are duplicates. All else is
+# compared as uploaded. `numbers` is from read_numbers().
+spell_alike <- function(values, numbers) {
+  numbers <- as.numeric(numbers)
+  is_number <- !is.na(numbers)
+  values[is_number] <- formatC(
+    numbers[is_number],
+    digits = 15L,
+    width = 1L,
+    format = "fg"
+  )
+  values
+}
+
+
 # Other -------------------------------------------------------------------
 
 # Predicate to test if all elements of a vector are whole numbers. This function
 # uses some code from the `?integer` documentation.
 is_whole_number <- function(x, tolerance = .Machine$double.eps^0.5) {
   abs(x - round(x)) < tolerance
-}
-
-# A single comma or point before exactly three digits: "1,200" may be 1200 or 1.2.
-# "0,812" can only be a decimal.
-is_ambiguous <- function(values, marks = ".,") {
-  str_detect(values, paste0("^[-+]?[1-9]\\d{0,2}[", marks, "]\\d{3}$")) %in%
-    TRUE
-}
-
-# Can a number only be read with a decimal point? True of "4.10" and "1,234.5",
-# but also of "1,234,567".
-needs_point <- function(values) {
-  thousands <- "[1-9]\\d{0,2}(,\\d{3})"
-  pattern <- paste0(
-    "^[-+]?(\\d*\\.\\d+|",
-    thousands,
-    "+\\.\\d+|",
-    thousands,
-    "{2,})$"
-  )
-  str_detect(values, pattern) %in% TRUE & !is_ambiguous(values)
-}
-
-swap_marks <- function(values) chartr(".,", ",.", values)
-
-# The decimal mark that the numbers in a data frame show, or NA if they show none
-# or both. Where commas separate the columns, nobody groups thousands by points,
-# so that even 4.120 shows one.
-detect_decimal_mark <- function(df, delim = "") {
-  values <- unlist(df, use.names = FALSE)
-  point <- any(needs_point(values)) ||
-    (delim == "," && any(is_ambiguous(values, ".")))
-  comma <- any(needs_point(swap_marks(values)))
-  if (point == comma) {
-    NA_character_
-  } else if (point) {
-    "."
-  } else {
-    ","
-  }
-}
-
-# Numbers as R writes them, but still as text: a decimal point and no thousands
-# separators. `mark` only decides the ambiguous ones. Other text is left alone.
-plain_numbers <- function(values, mark) {
-  ambiguous <- is_ambiguous(values)
-  has_comma <- needs_point(swap_marks(values)) | (ambiguous & mark == ",")
-  has_point <- needs_point(values) | (ambiguous & mark == ".")
-  values[has_comma] <- swap_marks(values[has_comma])
-  is_number <- has_comma | has_point
-  values[is_number] <- str_remove_all(values[is_number], ",")
-  values
-}
-
-ambiguous_message <- function(values) {
-  example <- values[1L]
-  decimal <- as.numeric(str_replace(example, ",", "."))
-  thousands <- as.numeric(str_remove(example, "[.,]"))
-  has_point <- str_detect(example, fixed("."))
-  paste0(
-    "ERROR: These numbers can be read in two ways: ",
-    quote_values(values),
-    ". With a decimal point, \"",
-    example,
-    "\" is ",
-    if (has_point) decimal else thousands,
-    ". With a decimal comma, it is ",
-    if (has_point) thousands else decimal,
-    ". Choose the decimal mark on the \"Data upload\" page."
-  )
 }
 
 # Double columns holding only whole numbers display better as integers. Only
@@ -462,6 +954,55 @@ format_after_upload <- function(df) {
   )
 }
 
+# Added by the app next to the test results
+columns_of_app <- c("uninformative", "bounds")
+
+# Columns that scrutiny adds. The mappers error if the data already have them.
+columns_of_test <- c(
+  "consistency",
+  "exp_incon",
+  "reason",
+  "digits_x",
+  "digits_sd",
+  "items_averaged",
+  "data_type"
+)
+
+# Is this `consistency` column from an earlier test? The user's own may hold
+# anything else, such as a reliability of 0.83.
+is_earlier_verdict <- function(df) {
+  "consistency" %in%
+    names(df) &&
+    ("scrutiny_app_version" %in%
+      names(df) ||
+      all(df$consistency %in% c("TRUE", "FALSE", NA)))
+}
+
+# What the app adds to a download of test results. If such a file is uploaded, these
+# columns are about the earlier test, and would pile up next to the new ones.
+columns_of_download <- c(
+  "case",
+  "decimal_places_mean",
+  "decimal_places_percentage",
+  "decimal_places_sd",
+  "expected_inconsistency_rate_for_random_means",
+  "expected_inconsistency_rate_for_random_percentages",
+  "uninformative",
+  "bounds",
+  "test_rounding",
+  "test_data_type",
+  "test_decimal_mark",
+  "test_items_averaged",
+  "test_decimal_places_mean",
+  "test_decimal_places_sd",
+  "test_sd_meaning",
+  "test_minimum",
+  "test_maximum",
+  "test_dispersion",
+  "scrutiny_app_version",
+  "scrutiny_version"
+)
+
 # No paper reports more decimal places than this. A value showing more, like
 # 0.30000000000000004, is a floating-point artefact of the software that wrote
 # the file, and testing it at that precision flags it falsely.
@@ -469,11 +1010,36 @@ max_digits <- 9L
 
 # Decimal places to declare to scrutiny, one per row: since 1.0.0 it takes them
 # as an explicit argument rather than inferring them from trailing zeros in
-# strings. Each value is tested at the precision it still shows, or at the
-# user's "Restore decimal zeros" value, whichever is greater.
-digits_declared <- function(col, digits_min) {
-  floor_digits <- if (isTRUE(digits_min >= 0)) as.integer(digits_min) else 0L
-  pmax(floor_digits, decimal_places(col), na.rm = TRUE)
+# strings. Each value is tested at the precision it shows, unless the user knows
+# how many decimal places were reported. Then, zeros missing from that number are
+# restored, and those beyond it are padding: as a number, 1.710 has none. Other
+# decimals beyond it still count.
+digits_declared <- function(col, digits_reported) {
+  if (!isTRUE(digits_reported > 0)) {
+    return(pmax(0L, decimal_places(col), na.rm = TRUE))
+  }
+  pmax(
+    as.integer(digits_reported),
+    decimal_places(as.numeric(col)),
+    na.rm = TRUE
+  )
+}
+
+# Spreadsheets pad all values in a column to the same number of decimal places.
+# Only one in ten should end in zero by chance, so if most do, the last place may
+# never have been reported. Returns how many places the values show without that
+# padding, or NULL if nothing suggests it.
+digits_without_padding <- function(col) {
+  digits <- decimal_places(col)
+  ends_in_zero <- digits > 0L & str_detect(col, "0$")
+  if (
+    length(unique(digits)) != 1L ||
+      sum(ends_in_zero) < 2L ||
+      mean(ends_in_zero) <= 0.5
+  ) {
+    return(NULL)
+  }
+  max(decimal_places(as.numeric(col[ends_in_zero])))
 }
 
 # A double can't carry trailing zeros, so a mean tested as 4.10 would display
