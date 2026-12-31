@@ -212,6 +212,20 @@ check("the question says what each choice means", {
       "is not a number\\. With .* it is 4\\.1\\."
     )
 })
+check("invisible characters around numbers are stripped, but no others", {
+  identical(
+    strip_invisible(c(
+      "\u00a05.20",
+      "5.20\u200b",
+      "\ufeff\u20095.20\u3000",
+      "1\u00a0200",
+      "\u00ad5.20",
+      "\u00a0",
+      NA
+    )),
+    c("5.20", "5.20", "5.20", "1\u00a0200", "\u00ad5.20", "", NA)
+  )
+})
 # Compared with scrutiny's own spelling of numbers
 check("a number is spelled the same way next to text and next to numbers", {
   written <- c("5.30", "100000", "1e5", "0.00001", "1234567.25", "0.10", "7")
@@ -382,6 +396,69 @@ check("one bound alone only limits the mean, and none nothing", {
 check("bounds that are no whole numbers still limit the SD", {
   identical(in_bounds(3.0, 2.24, 0.9, 5), "Passed") &&
     identical(in_bounds(3.0, 2.50, 0.9, 5), "SD too high")
+})
+large_range <- function(x, sd, n, mx, digits_x = 0) {
+  tibble(x, sd, n, items_averaged = 1, digits_x, digits_sd = 2) |>
+    mutate(reason = "Passed all") |>
+    check_bounds(0, mx, "up_or_down", "sd_sample")
+}
+# 99 scores at the maximum of 10 million and one just below. The highest SD came
+# out as 0.
+check("floating-point error in large numbers doesn't flag a possible SD", {
+  identical(large_range(9999999.99, 0.10, 100, 1e7, 2), "Passed") &&
+    identical(large_range(34000000, 1.58, 1000, 3.4e7, 1), "Passed")
+})
+check("...and large ranges still limit it", {
+  # The scores 200000, 50000, 0, 0, 0 have the highest one.
+  identical(large_range(50000, 90000, 5, 2e5), "SD too high") &&
+    identical(large_range(50000, 86602.54, 5, 2e5), "Passed")
+})
+
+# The textbook standard error against every count. The ends of the rounding ranges
+# are far from these values, except for ties, which the last check is about.
+textbook_by_hand <- function(n, digits, unit) {
+  k <- 0:n
+  reported <- \(values) round(values, digits)
+  se <- sqrt(k * (n - k) / n) / n
+  fitting <- distinct(tibble(x = reported(k / n), sd = reported(se)))
+  cases <- as_tibble(expand.grid(
+    x = unique(fitting$x),
+    sd = reported(seq(0, max(se) + 3 * unit, by = unit))
+  ))
+  app <- fits_textbook_se(
+    mutate(
+      cases,
+      n = n,
+      digits_x = digits,
+      digits_sd = digits,
+      consistency = FALSE
+    ),
+    "up"
+  )
+  identical(
+    app,
+    paste(cases$x, cases$sd) %in% paste(fitting$x, fitting$sd)
+  )
+}
+check("the textbook standard error fits if some count has it", {
+  all(
+    textbook_by_hand(7, 2, 0.01),
+    textbook_by_hand(22, 3, 0.001),
+    textbook_by_hand(41, 3, 0.001),
+    textbook_by_hand(150, 4, 0.0001)
+  )
+})
+check("...with the rounding method that was chosen", {
+  # 2 of 4 have a standard error of exactly 0.25.
+  fits <- function(sd, rounding) {
+    tibble(x = 0.5, sd, n = 4, digits_x = 2, digits_sd = 1) |>
+      mutate(consistency = FALSE) |>
+      fits_textbook_se(rounding)
+  }
+  identical(fits(c(0.2, 0.3), "up_or_down"), c(TRUE, TRUE)) &&
+    identical(fits(c(0.2, 0.3), "up"), c(FALSE, TRUE)) &&
+    identical(fits(c(0.2, 0.3), "down"), c(TRUE, FALSE)) &&
+    identical(fits(c(0.2, 0.3), "trunc"), c(TRUE, FALSE))
 })
 
 # Numbers kept as text must sort by value.
@@ -1580,6 +1657,45 @@ testServer(shinyAppFile("app.R"), {
     all(read.csv(output$download_consistency_test)$test_rounding == "up")
   )
 
+  # Without the mark, Excel on Windows garbles umlauts. With it, the first column
+  # must keep its name, also if it is quoted and has a delimiter in it.
+  check("downloads have a byte order mark, which does no harm in an upload", {
+    lines <- c("\ufeff\"Größe, cm\";x;n", "Übung – 1;4.10;25")
+    read_as(lines, "ask")
+    names_read <- names(user_data())
+    file <- output$download_consistency_test
+    session$setInputs(input_df = upload(file), x = "mean")
+    identical(names_read, c("Größe, cm", "x", "n")) &&
+      identical(readBin(file, "raw", 3), as.raw(c(0xef, 0xbb, 0xbf))) &&
+      identical(names(raw_data())[1], "case") &&
+      identical(tested_df()$grosse_cm, "Übung – 1")
+  })
+
+  # Its `type` was ignored, so that correct means of continuous data were flagged.
+  from_inspect <- c(
+    "label,type,mean,sd,n,test,consistent,inconsistency",
+    "a,Any mean,4.13,1.20,25,Bounds,TRUE,",
+    "b,Any mean,4.13,1.20,,Bounds,NA,",
+    "c,Percentage,45.5,,22,GRIM,TRUE,",
+    "d,Percentage,45.4,,22,GRIM,FALSE,Percentage fails GRIM",
+    "e,Whole-number mean,4.12,1.20,25,GRIM+GRIMMER,TRUE,"
+  )
+  check("a file from the INSPECT-SR app gets a note on types that don't fit", {
+    read_as(from_inspect, "ask", x = "mean")
+    as_means <- output$inspect_types_note$html
+    session$setInputs(mean_percent = "Percentage")
+    as_percentages <- output$inspect_types_note$html
+    str_detect(as_means, "1 row\\(s\\) have the type \"Any mean\"") &&
+      str_detect(as_means, "2 row\\(s\\) have the type \"Percentage\"") &&
+      !str_detect(as_means, "Whole-number mean") &&
+      str_detect(as_percentages, "1 row\\(s\\) .*\"Whole-number mean\"") &&
+      !str_detect(as_percentages, "type \"Percentage\"")
+  })
+  check("...but the user's own `type` column doesn't", {
+    read_as(c("x,n,type", "4.10,25,Percentage"), "ask")
+    is.null(output$inspect_types_note)
+  })
+
   # The app asked how to read three decimal places that it had written itself.
   for (name_test in c("GRIM", "GRIMMER")) {
     read_as(c("x,sd,n", "3.456,1.234,50"), ".", name_test = name_test)
@@ -1974,6 +2090,253 @@ testServer(shinyAppFile("app.R"), {
   check("a column of the user's own called bounds survives", {
     read_as(c("x,sd,n,bounds", "5.20,2.54,30,1-7"), "ask", name_test = "GRIMMER")
     read.csv(output$download_consistency_test)$bounds == "1-7"
+  })
+
+  # A non-breaking space was reported as if 5.20 weren't a number.
+  check("numbers with invisible characters around them are tested", {
+    lines <- c(
+      "x,n,other",
+      "\u00a05.20,30\u200b,\u20095.2",
+      "4.10\u202f,\ufeff25,7",
+      "\u00a0,30,8",
+      "NR\u00a0,30,9"
+    )
+    read_as(lines, "ask") == "5.20 30 / 4.10 25" &&
+      identical(test_input()$digits_x, c(2L, 2L)) &&
+      n_dropped() == 2L &&
+      max(duplicate_count_df()$frequency) == 3L
+  })
+  check("...but not with a soft hyphen, which may be a minus sign", {
+    msg <- read_as(c("x,n", "\u00ad5.20,30"), "ask")
+    str_detect(msg, "numbers only\\. Found: \"\u00ad5.20\"$")
+  })
+
+  # scrutiny refuses to test some large numbers. One of them stopped all tests.
+  dropped_note <- function() {
+    str_squish(str_remove_all(output$dropped_rows_note$html, "<[^>]*>"))
+  }
+  check("GRIMMER leaves out a row that it can't test, and only that one", {
+    lines <- c(
+      "x,sd,n",
+      ",1.20,30",
+      "5.20,2.54,30",
+      "45.23,12.34,200000000",
+      "4.10,1.20,25"
+    )
+    read_as(lines, "ask", name_test = "GRIMMER")
+    identical(results_display()$Case, c(2L, 4L)) &&
+      identical(
+        results_display()$Consistency,
+        c("Consistent", "Inconsistent")
+      ) &&
+      identical(unique(tested_df_seq()$case), 4L)
+  })
+  check("...and says which one and why, apart from missing values", {
+    str_detect(dropped_note(), "1 of 4 row\\(s\\) .* value was missing\\. ") &&
+      str_detect(
+        dropped_note(),
+        "1 of 4 .* GRIMMER can't test them: case 3 \\(n is too large for GRIMMER\\)"
+      ) &&
+      str_detect(dropped_note(), "remaining 2 row\\(s\\) only\\.$")
+  })
+  check("...and counts it in the summary, also apart from them", {
+    df <- rename_after_audit(df_audit(), FALSE)
+    df$`Rows excluded (missing values)` == 1L &&
+      df$`Rows excluded (could not be tested)` == 1L &&
+      df$`All cases` == 2L &&
+      nrow(read.csv(output$download_consistency_test)) == 2L
+  })
+  check("...unless there is none", {
+    read_as(c("x,sd,n", "4.10,1.20,25"), "ask", name_test = "GRIMMER")
+    !"refused_rows" %in% names(df_audit()) && is.null(output$dropped_rows_note)
+  })
+  # The bounds must stay with their rows.
+  check("...and doesn't shift the bounds", {
+    lines <- c("x,n,lo,hi", "4.10,3e13,1,2", "4.10,25,1,2", "4.10,25,1,5")
+    read_as(lines, "ask", min_col = "lo", max_col = "hi")
+    identical(results_display()$Bounds, c("Mean out of bounds", "Passed"))
+  })
+  for (name_test in c("GRIM", "DEBIT")) {
+    check(paste(name_test, "leaves out percentages that it can't test"), {
+      lines <- c(
+        "x,sd,n",
+        "45.5,0.51,22",
+        "45.454545455,0.498,22000",
+        "10.4,0.12,23"
+      )
+      read_as(lines, "ask", name_test = name_test, mean_percent = "Percentage")
+      identical(tested_df()$consistency, c(TRUE, FALSE)) &&
+        identical(results_display()$Case, c(1L, 3L)) &&
+        str_detect(dropped_note(), "case 2 \\(x times the sample size is too")
+    })
+  }
+  check("if no row can be tested, a message says why", {
+    read_as(c("x,sd,n", "45.23,12.34,2e8"), "ask", name_test = "GRIMMER")
+    silent(output$output_df) &&
+      str_detect(fail_msg(tested_df()), "any of the rows: case 1 \\(n is too")
+  })
+  # An SD of 0.48 is too low for this mean, but the test of 0.50 is refused.
+  check("cases without dispersed sequences are named", {
+    lines <- c("x,sd,n", "4.10,1.20,25", "4.50,0.48,2e8")
+    read_as(lines, "ask", name_test = "GRIMMER")
+    seq_note <- output$refused_seq_note$html
+    both_fail <- !any(tested_df()$consistency)
+    cases <- unique(tested_df_seq()$case)
+    read_as(lines[-2], "ask", name_test = "GRIMMER")
+    both_fail &&
+      identical(cases, 1L) &&
+      str_detect(seq_note, "sequences for case 2 \\(n is too large") &&
+      str_detect(fail_msg(tested_df_seq()), "sequences for case 1 \\(n is too")
+  })
+  # It was labelled "Consistent (uninformative)".
+  check("a negative SD is inconsistent, even where others can't fail", {
+    read_as(c("x,sd,n", "5,-1,1000", "5,1,1000"), "ask", name_test = "GRIMMER")
+    identical(
+      results_display()$Consistency,
+      c("Inconsistent", "Consistent (uninformative)")
+    )
+  })
+
+  # 10 of 22 people. The standard error is 10.87 from the sample SD and 10.62 from
+  # the textbook formula.
+  textbook <- c("x,sd,n", "45.5,10.9,22", "45.5,10.6,22", "45.5,10.4,22")
+  as_se <- function(lines, mean_percent, ...) {
+    read_as(
+      lines,
+      "ask",
+      name_test = "DEBIT",
+      mean_percent = mean_percent,
+      sd_meaning = "se",
+      ...
+    )
+    tested_df()$consistency
+  }
+  check("DEBIT accepts the textbook standard error, too", {
+    proportions <- c(
+      "x,sd,n",
+      "0.455,0.109,22",
+      "0.455,0.106,22",
+      "0.455,0.104,22"
+    )
+    identical(as_se(proportions, "Mean"), c(TRUE, TRUE, FALSE)) &&
+      identical(as_se(textbook, "Percentage"), c(TRUE, TRUE, FALSE))
+  })
+  check("...also in the summary and in dispersed sequences", {
+    hits <- filter(results_seq_display(), Consistency == "Consistent")
+    df_audit()$incon_cases == 1L &&
+      isTRUE(all.equal(df_audit()$emp_incon, 1 / 3)) &&
+      identical(hits$SD[hits$Variable == "SD"], c("10.6", "10.9")) &&
+      df_audit_seq()$hits_sd == 2L &&
+      df_audit_seq()$diff_sd_up == 2L
+  })
+  # 1 of 100. As a proportion, 0.995 could not be right.
+  check("...and to find out the scale of a standard error", {
+    as_se(c("x,sd,n", "1.0,0.995,100"), "Percentage") &&
+      identical(mapper_input()$sd_in_points, TRUE) &&
+      identical(results_display()$SD, "0.995")
+  })
+  check("...with the rounding method that was chosen", {
+    # The ceiling of 45.4545 is 45.46.
+    lines <- c("x,sd,n", "45.45,10.62,22", "45.46,10.62,22")
+    identical(as_se(lines, "Percentage"), c(TRUE, FALSE)) &&
+      identical(
+        as_se(lines, "Percentage", rounding = "Ceiling"),
+        c(FALSE, TRUE)
+      )
+  })
+  check("...but not for SDs", {
+    read_as(textbook, "ask", name_test = "DEBIT", mean_percent = "Percentage")
+    !any(tested_df()$consistency)
+  })
+
+  # 10 of 22 have population SD 49.8. No kind of SD can be 12.0.
+  pop_sds <- c("x,sd,n", "45.5,51.0,22", "45.5,49.8,22", "45.5,12.0,22")
+  pop_note <- function(...) {
+    read_as(pop_sds, "ask", mean_percent = "Percentage", ...)
+    str_squish(output$population_sd_note$html %||% "")
+  }
+  check("a note counts the failed SDs that fit as population SDs", {
+    str_detect(
+      pop_note(name_test = "DEBIT"),
+      "1 of 2 inconsistent .* set \"SD reported as\""
+    ) &&
+      identical(tested_df()$consistency, c(TRUE, FALSE, FALSE))
+  })
+  check("...but only for sample SDs, and only if there are any", {
+    pop_sds <- c(pop_sds[1], pop_sds[4])
+    read_as(pop_sds, "ask", name_test = "DEBIT", mean_percent = "Percentage")
+    is.null(output$population_sd_note) &&
+      !nzchar(pop_note(name_test = "DEBIT", sd_meaning = "se"))
+  })
+  check("...never for GRIMMER", {
+    read_as(c("x,sd,n", "3.0,1.90,5"), "ask", name_test = "GRIMMER")
+    !tested_df()$consistency && is.null(output$population_sd_note)
+  })
+
+  # What a click on a row shows. NULL is what the browser reports for a new table.
+  explained <- function(row) {
+    session$setInputs(output_df_rows_selected = NULL)
+    session$setInputs(output_df_rows_selected = row)
+    str_squish(str_remove_all(output$explanation$html, "<[^>]*>"))
+  }
+  hint <- "Select a row to see why it is consistent or inconsistent."
+  lines <- c("x,sd,n", ",1.20,30", "5.20,2.54,30", "4.10,1.20,25")
+  check("a selected row is explained, by its case number", {
+    read_as(lines, "ask")
+    is_hint <- explained(NULL) == hint
+    failed <- explained(2)
+    passed <- explained(1)
+    is_hint &&
+      str_detect(
+        failed,
+        "^Case 3: Inconsistent.* no integer .* not to 4.10\\.$"
+      ) &&
+      str_detect(passed, "^Case 2: Consistent.* rounds to 5.20\\.$")
+  })
+  check("...and only this table lets the user select rows", {
+    mode <- \(table) str_extract(table, "\"mode\":\"(\\w+)\"", group = 1L)
+    mode(output$output_df) == "single" && mode(output$uploaded_data) == "none"
+  })
+  check("...but isn't explained any more after new results", {
+    explained(2)
+    session$setInputs(rounding = "Up")
+    new_setting <- output$explanation$html
+    explained(2)
+    read_as(c("x,sd,n", "1.10,1,10", "2.34,1,10", "2.4,1,5"), "ask")
+    new_file <- output$explanation$html
+    all(c(new_setting, new_file) == hint)
+  })
+  check("...and not in place of an error message", {
+    read_as("x,sd,n", "ask")
+    is.null(output$explanation)
+  })
+  check("GRIMMER is explained", {
+    read_as(c("x,sd,n", "5.20,2.53,30"), "ask", name_test = "GRIMMER")
+    str_detect(explained(1), "^Case 1: Inconsistent .*sum of squares")
+  })
+  check("DEBIT is, too, and how percentages became proportions", {
+    lines <- c("x,sd,n,explanation", "45.5,12.0,22,a", "45.5,0.12,22,b")
+    read_as(lines, "ask", name_test = "DEBIT", mean_percent = "Percentage")
+    points <- explained(1)
+    str_detect(
+      points,
+      "45.5% is 0.455 here\\. The SD of 12.0 is 0.120\\. DEBIT is"
+    ) &&
+      str_detect(points, "above that range\\.$") &&
+      str_detect(explained(2), "The SD of 0.12 is read as a proportion, too:")
+  })
+  check("an explanation doesn't contradict the textbook standard error", {
+    as_se(textbook, "Percentage")
+    explanations <- vapply(1:3, explained, "")
+    identical(
+      str_detect(explanations, "consistent with the textbook"),
+      c(FALSE, TRUE, FALSE)
+    ) &&
+      !str_detect(explanations[2], "that range") &&
+      identical(
+        str_detect(explanations, "textbook .* doesn't fit, either\\.$"),
+        c(FALSE, FALSE, TRUE)
+      )
   })
 
   # The example data gets its two decimal places back.

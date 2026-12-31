@@ -102,7 +102,8 @@ rename_after_audit <- function(df, percent) {
     "Cases checked against bounds" = "bounds_cases",
     "Cases out of bounds" = "out_of_bounds",
     "Distinct sample sizes" = "distinct_n",
-    "Rows excluded (missing values)" = "excluded_rows"
+    "Rows excluded (missing values)" = "excluded_rows",
+    "Rows excluded (could not be tested)" = "refused_rows"
   )
   cols[paste0(
     "Expected inconsistency rate for random ",
@@ -250,6 +251,107 @@ label_consistency <- function(df) {
   df
 }
 
+# Tests all rows of `input`, which is test_input() or a part of it. `textbook` says
+# which standard errors only pass by the textbook formula. NULL if it wasn't tried.
+test_rows <- function(input, name_test, percent, sd_meaning, rounding) {
+  if (name_test == "DEBIT" && percent) {
+    input <- as_proportions(input, rounding, sd_meaning)
+  }
+  out <- switch(
+    name_test,
+    "GRIM" = grim_map(
+      input$df,
+      digits_x = input$digits_x,
+      data_type = "integer",
+      x_meaning = if (percent) "percentage" else "mean",
+      rounding = rounding
+    ),
+    "GRIMMER" = grimmer_map(
+      input$df,
+      digits_x = input$digits_x,
+      digits_sd = input$digits_sd,
+      data_type = "integer",
+      sd_meaning = sd_meaning,
+      rounding = rounding
+    ),
+    "DEBIT" = debit_map(
+      input$df,
+      digits_x = input$digits_x,
+      digits_sd = input$digits_sd,
+      data_type = "integer",
+      sd_meaning = sd_meaning,
+      rounding = rounding
+    )
+  )
+  textbook <- if (name_test == "DEBIT" && sd_meaning == "se") {
+    fits_textbook_se(out, rounding)
+  }
+  if (!is.null(textbook)) {
+    out$consistency <- out$consistency | textbook
+  }
+  list(
+    input = input,
+    out = out,
+    textbook = textbook,
+    uninformative = is_uninformative(out, sd_meaning, rounding)
+  )
+}
+
+input_rows <- function(input, rows) {
+  lapply(input, \(x) if (is.data.frame(x)) x[rows, ] else x[rows])
+}
+
+# Applies `test` to all `rows` that scrutiny doesn't refuse. It refuses, for example,
+# numbers that are too large for an exact test, and a single one would stop the test
+# of all others. `result` is NULL if none is left.
+test_accepted <- function(rows, test) {
+  result <- tryCatch(test(rows), error = \(e) NULL)
+  refused <- tibble(row = integer(0L), reason = character(0L))
+  if (is.null(result)) {
+    refused <- tibble(row = rows, reason = why_refused(rows, test))
+    refused <- filter(refused, !is.na(reason))
+    accepted <- setdiff(rows, refused$row)
+    result <- if (length(accepted) > 0L) test(accepted)
+  }
+  list(result = result, refused = refused)
+}
+
+# The first line of scrutiny's error for each row, or NA if there is none. The error
+# for many rows only names the first one, so those are tried in smaller groups.
+# ponytail: each error takes about 0.04 s, so thousands of refused rows take minutes.
+why_refused <- function(rows, test) {
+  reason <- tryCatch(
+    {
+      test(rows)
+      NA_character_
+    },
+    error = \(e) str_extract(conditionMessage(e), "^.*")
+  )
+  if (is.na(reason) || length(rows) == 1L) {
+    return(rep(reason, length(rows)))
+  }
+  size <- if (length(rows) > 50L) 50L else 1L
+  groups <- split(rows, (seq_along(rows) - 1L) %/% size)
+  unlist(lapply(groups, why_refused, test), use.names = FALSE)
+}
+
+# For a message, such as "case 3, 7 (n is too large for GRIMMER)"
+name_refused <- function(case, reason) {
+  cases <- vapply(split(case, reason), FUN.VALUE = "", \(case) {
+    toString(c(head(case, 10L), if (length(case) > 10L) "..."))
+  })
+  reasons <- str_remove_all(names(cases), "`|\\.$")
+  paste0("case ", cases, " (", reasons, ")", collapse = ", ")
+}
+
+refused_seq_message <- function(refused) {
+  paste0(
+    "There are no dispersed sequences for ",
+    name_refused(refused$case, refused$reason),
+    "."
+  )
+}
+
 # A test is uninformative for a row if and only if it can't fail: everything with
 # this sample size, these items, and these decimal places would pass. DEBIT never
 # is, because an SD can always be too large.
@@ -271,7 +373,8 @@ is_uninformative <- function(df, sd_meaning, rounding) {
     sd_meaning,
     rounding
   )
-  out[match(key, unique(key))]
+  # A negative SD fails even there.
+  out[match(key, unique(key))] & !df$consistency %in% FALSE
 }
 
 # Can no mean and no SD with these decimal places fail GRIMMER? Found by testing them.
@@ -336,15 +439,19 @@ grimmer_uninformative <- function(
 # from 1 to 5 with mean 3 reach 2.00, not 2.24. Inf if it can't be worked out.
 whole_number_sd_max <- function(lo, hi, mn, mx, n, items) {
   # In steps of 1 / items above mn, each score is a whole number from 0 to `w`,
-  # and the scores add up to a whole number from `from` to `to`.
+  # and the scores add up to a whole number from `from` to `to`. `eps` absorbs
+  # floating-point error, which grows with the numbers.
   w <- (mx - mn) * items
-  from <- ceiling((lo - mn) * items * n - 1e-6)
-  to <- floor((hi - mn) * items * n + 1e-6)
+  eps <- 1e-6 + 1e-15 * (abs(mn) + abs(mx)) * items * n
+  from <- ceiling((lo - mn) * items * n - eps)
+  to <- floor((hi - mn) * items * n + eps)
   # For a given sum, the SD is largest with as many scores as possible at `w`,
-  # one taking what is left, and all others at 0.
+  # one taking what is left, and all others at 0. Turning the scale around doesn't
+  # change the SD. Without this, a mean close to a large maximum would give a small
+  # difference between two huge, inexact numbers.
   sum_sq_dev <- function(total) {
-    rest <- total %% w
-    dev <- total * w - rest * (w - rest) - total^2 / n
+    small <- pmin(total, n * w - total)
+    dev <- small %/% w * w^2 + (small %% w)^2 - small^2 / n
     if_else(total >= from & total <= to, dev, 0)
   }
   # Between two multiples of `w`, this is lowest somewhere inside, so the best sum
@@ -399,6 +506,47 @@ check_bounds <- function(df, mn, mx, rounding, sd_meaning) {
   out
 }
 
+# Which failed cases in `df`, from debit_map(), fit the textbook standard error of a
+# proportion, sqrt(p * (1 - p) / n)? DEBIT itself only knows the slightly higher one
+# of a sample SD. The proportion must be a count k divided by n.
+fits_textbook_se <- function(df, rounding) {
+  n <- as.numeric(df$n)
+  x <- roundwork::unround(df$x, rounding, digits = df$digits_x)
+  se <- roundwork::unround(df$sd, rounding, digits = df$digits_sd)
+  # The counts from `from` to `to` give the reported proportion. `eps` absorbs
+  # floating-point error at the ends, which may or may not belong to the range.
+  eps <- 1e-6
+  from <- if_else(
+    x$incl_lower,
+    ceiling(x$lower * n - eps),
+    floor(x$lower * n + eps) + 1
+  )
+  to <- if_else(
+    x$incl_upper,
+    floor(x$upper * n + eps),
+    ceiling(x$upper * n - eps) - 1
+  )
+  from <- pmax(from, 0)
+  to <- pmin(to, n)
+  fits <- function(k) {
+    k <- pmin(pmax(k, from), to)
+    value <- sqrt(k * (n - k) / n) / n
+    eps <- 1e-12
+    from <= to &
+      value >= se$lower - if_else(se$incl_lower, eps, -eps) &
+      value <= se$upper + if_else(se$incl_upper, eps, -eps)
+  }
+  # The standard error is highest at n / 2 and falls evenly on both sides. So if any
+  # count fits, one of these does: the first on each side to reach the lower end of
+  # the reported value's range, or a neighbor, or the closest one between `from` and
+  # `to`. If none can reach it, n / 2 won't fit, either.
+  first <- ceiling(
+    n / 2 - sqrt(pmax(n^2 / 4 - pmax(se$lower, 0)^2 * n^3, 0))
+  )
+  any_fits <- lapply(-1:1, \(i) fits(first + i) | fits(n - first - i))
+  Reduce(`|`, any_fits) %in% TRUE & df$consistency %in% FALSE
+}
+
 # DEBIT works on proportions: 45.5% is 0.455, with two more decimal places. The SD
 # of a percentage may be reported on either scale, as 0.51 or 51.0. It is in
 # percentage points if it is above 1 or has no decimals: read as proportions, "0"
@@ -413,14 +561,18 @@ as_proportions <- function(input, rounding, sd_meaning) {
   in_points <- input$digits_sd == 0L | df$sd > 1
   either <- which(!in_points)
   if (length(either) > 0L) {
-    in_points[either] <- debit_map(
-      points[either, c("x", "sd", "n")],
-      digits_x = digits_x[either],
-      digits_sd = digits_points[either],
-      data_type = "integer",
-      sd_meaning = sd_meaning,
-      rounding = rounding
-    )$consistency %in% TRUE
+    tested <- test_rows(
+      list(
+        df = points[either, c("x", "sd", "n")],
+        digits_x = digits_x[either],
+        digits_sd = digits_points[either]
+      ),
+      "DEBIT",
+      percent = FALSE,
+      sd_meaning,
+      rounding
+    )
+    in_points[either] <- tested$out$consistency %in% TRUE
   }
   df$sd <- if_else(in_points, points$sd, df$sd)
   input$df <- df
@@ -441,6 +593,60 @@ as_reported <- function(df, sd_in_points) {
   df$sd <- df$sd * if_else(sd_in_points, 100, 1)
   df$digits_sd <- df$digits_sd - if_else(sd_in_points, 2L, 0L)
   df
+}
+
+# Why did a case pass or fail? In paragraphs. `tested` is from test_rows().
+explain_case <- function(tested, row) {
+  # scrutiny adds a column of this name.
+  case <- tested$out[row, names(tested$out) != "explanation"]
+  in_points <- tested$input$sd_in_points[row]
+  if (!is.null(in_points)) {
+    reported <- format_tested_values(as_reported(case, in_points))
+    proportions <- format_tested_values(case)
+    intro <- paste0(
+      "DEBIT works with proportions, so ",
+      reported$x,
+      "% is ",
+      proportions$x,
+      " here. The SD of ",
+      reported$sd,
+      if (in_points) {
+        paste0(" is ", proportions$sd, ".")
+      } else {
+        " is read as a proportion, too: it doesn't fit in percentage points."
+      }
+    )
+  } else {
+    intro <- NULL
+  }
+  formula <- "sqrt(p * (1 \u2013 p) / N)"
+  # scrutiny would explain why such a case fails.
+  if (isTRUE(tested$textbook[row])) {
+    return(c(
+      intro,
+      paste0(
+        "This is consistent with the textbook standard error of a proportion, ",
+        formula,
+        ". It doesn't fit the sample SD divided by the square root of N, but ",
+        "either is accepted."
+      )
+    ))
+  }
+  # Without the first paragraph, which lists the arguments, and the last, which
+  # repeats the verdict.
+  explanation <- tryCatch(
+    str_split_1(explain_map(case)$explanation, "\n\n") |>
+      head(-1L) |>
+      tail(-1L),
+    error = \(e) "There is no explanation for this case."
+  )
+  c(
+    intro,
+    explanation,
+    if (isFALSE(tested$textbook[row]) && case$consistency %in% FALSE) {
+      paste0("The textbook standard error, ", formula, ", doesn't fit, either.")
+    }
+  )
 }
 
 # grim_plot_grid() draws one precision per raster and errors on a mix. DEBIT's plot
@@ -468,7 +674,8 @@ quote_values <- function(values) {
 # A download that hits a validate() message would otherwise just fail in the
 # browser, without saying why. `df` is forced here so that its error is caught.
 # `settings` and the versions are recorded as columns: without them, a verdict
-# can't be reproduced from the file.
+# can't be reproduced from the file. write_excel_csv() adds the byte order mark
+# without which Excel on Windows garbles umlauts.
 write_download <- function(df, file, settings = list()) {
   df <- tryCatch(df, error = function(e) {
     msg <- conditionMessage(e)
@@ -485,7 +692,7 @@ write_download <- function(df, file, settings = list()) {
       scrutiny_app_version = .env$app_version,
       scrutiny_version = as.character(utils::packageVersion("scrutiny"))
     ) |>
-    write_csv(file)
+    write_excel_csv(file, quote = "needed")
 }
 
 # Tables that grow with the upload are paged on the server, so the browser only
@@ -493,7 +700,7 @@ write_download <- function(df, file, settings = list()) {
 # Short ones look as before, without search box and pager. Numbers kept as text
 # for their trailing zeros would sort as text, 10.92 before 4.10. As a factor,
 # they sort by its levels.
-long_table <- function(df, rownames = FALSE) {
+long_table <- function(df, rownames = FALSE, selection = "none") {
   is_number_text <- function(col) {
     is.character(col) && !anyNA(number_text(col[!is.na(col)], "."))
   }
@@ -503,6 +710,7 @@ long_table <- function(df, rownames = FALSE) {
   DT::datatable(
     mutate(df, across(where(is_number_text), sort_by_value)),
     rownames = rownames,
+    selection = selection,
     options = list(
       pageLength = 25L,
       order = list(),
@@ -537,6 +745,13 @@ styled_table_div <- function(output_id) {
 # points. A raised point, as in The Lancet ("5·23"), is always a decimal point.
 # Anything else is text and stays as uploaded: "1,2,3", "5'11", "1 200", "45%".
 raised_point <- "[\u00b7\u2219\u22c5]"
+
+# Copied from an article or a website, a cell can have Unicode spaces around it and
+# invisible characters in it. Those have no meaning in a number. A soft hyphen
+# (U+00AD) may have one, because some PDFs use it as a minus sign, so it is left in.
+strip_invisible <- function(values) {
+  str_trim(str_remove_all(values, "[\u200b-\u200f\u2060\ufeff]"))
+}
 
 # A number as R writes it, for `mark` "." or ",". Returned as text, because a
 # double loses trailing zeros. NA if the string is no number in that notation.

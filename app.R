@@ -184,9 +184,9 @@ ui <- page_navbar(
             "Sample SDs divide by N \u2013 1, population SDs by N. Keep \"Sample \
             SD\", the most common kind, unless you have reason to doubt it: \
             \"Sample or population\" misses more wrong SDs. A standard error \
-            is taken to be the sample SD divided by the square root of N. That \
-            of a percentage may be sqrt(p * (1 \u2013 p) / N) instead, which is \
-            slightly lower."
+            is taken to be the sample SD divided by the square root of N. For \
+            percentages and proportions, DEBIT also accepts the textbook \
+            formula, sqrt(p * (1 \u2013 p) / N), which is slightly lower."
           )
       ),
       selectInput(
@@ -301,7 +301,9 @@ ui <- page_navbar(
     "Consistency testing",
     p(text_whole_numbers),
     uiOutput("dropped_rows_note"),
+    uiOutput("inspect_types_note"),
     uiOutput("precision_note"),
+    uiOutput("population_sd_note"),
 
     # Basic analyses -- two long cards side by side:
     layout_columns(
@@ -317,6 +319,8 @@ ui <- page_navbar(
           maximum column. It does not affect \"Consistency\"."
         ),
         DT::DTOutput("output_df"),
+        # In the footer, because the table scrolls.
+        card_footer(uiOutput("explanation")),
         max_height = "500px",
         full_screen = TRUE
       ),
@@ -345,6 +349,7 @@ ui <- page_navbar(
       styled_table_div("output_df_audit"),
       full_screen = TRUE
     ),
+    uiOutput("refused_seq_note"),
     # Further analyses -- two long cards side by side:
     layout_columns(
       col_widths = c(7, 5),
@@ -557,15 +562,19 @@ server <- function(input, output, session) {
       delim = delim,
       col_types = cols(.default = col_character()),
       locale = locale(encoding = encoding),
-      # Placeholders that papers print for a missing value. Read as missing,
-      # the row is dropped and counted; as text, it blocked the whole test.
-      na = c(
-        "", "NA", "N/A", "n/a", "NR", # fmt: skip
-        "-", "\u2013", "\u2014", "\u2212", "\u2010", "\u2011"
-      ),
       trim_ws = TRUE,
       show_col_types = FALSE
     )
+    # Placeholders that papers print for a missing value. Read as missing,
+    # the row is dropped and counted; as text, it blocked the whole test.
+    placeholders <- c(
+      "", "NA", "N/A", "n/a", "NR", # fmt: skip
+      "-", "\u2013", "\u2014", "\u2212", "\u2010", "\u2011"
+    )
+    out[] <- lapply(out, \(col) {
+      col <- strip_invisible(col)
+      replace(col, col %in% placeholders, NA)
+    })
     # Otherwise, the duplicate summaries fail on an empty table.
     validate(need(nrow(out) > 0L, "ERROR: The file has no data rows."))
     out
@@ -1064,36 +1073,90 @@ server <- function(input, output, session) {
     )
   })
 
-  # The same, with percentages as the proportions that DEBIT needs. GRIM converts
-  # them itself.
-  mapper_input <- reactive({
-    ti <- test_input()
-    if (input$name_test == "DEBIT" && percent()) {
-      ti <- as_proportions(ti, rounding_method(), input$sd_meaning)
-    }
-    ti
-  })
+  # The same without the rows that scrutiny refuses to test, and with percentages
+  # as the proportions that DEBIT needs. GRIM converts them itself.
+  mapper_input <- reactive(tested()$input)
 
   # How many rows the tests never saw. Silence here would understate the
   # denominator of every rate the app reports.
   n_dropped <- reactive(nrow(user_data()) - nrow(testable_data()))
 
   output$dropped_rows_note <- renderUI({
-    n_dropped <- n_dropped()
-    if (n_dropped < 1) {
+    n_all <- nrow(user_data())
+    refused <- tested()$refused
+    reasons <- c(
+      if (n_dropped() > 0L) {
+        sprintf(
+          "%d of %d row(s) were excluded from testing because a required
+          value was missing.",
+          n_dropped(),
+          n_all
+        )
+      },
+      if (nrow(refused) > 0L) {
+        sprintf(
+          "%d of %d row(s) were excluded because %s can't test them: %s.",
+          nrow(refused),
+          n_all,
+          input$name_test,
+          name_refused(refused$case, refused$reason)
+        )
+      }
+    )
+    if (length(reasons) == 0L) {
       return(NULL)
     }
     tags$p(
       class = "text-warning-emphasis",
+      paste("\u26a0", paste(reasons, collapse = " ")),
       sprintf(
-        "\u26a0 %d of %d row(s) were excluded from testing because a required
-        value was missing. Reported counts and rates below cover the remaining
-        %d row(s) only.",
-        n_dropped,
-        nrow(user_data()),
-        nrow(testable_data())
+        "Reported counts and rates below cover the remaining %d row(s) only.",
+        nrow(tested_df())
       )
     )
+  })
+
+  # Downloads from the INSPECT-SR Consistency Tester have the kind of data in
+  # `type`, row by row, but the tests here treat all rows alike. The other columns
+  # tell it from a `type` of the user's own.
+  output$inspect_types_note <- renderUI({
+    # If there is nothing to test, the tables below say why.
+    df <- tryCatch(mapper_input()$df, error = \(e) NULL)
+    if (!all(c("type", "test", "consistent", "inconsistency") %in% names(df))) {
+      return()
+    }
+    n_any <- sum(df$type %in% "Any mean")
+    other <- if (percent()) "Whole-number mean" else "Percentage"
+    n_other <- sum(df$type %in% other)
+    notes <- c(
+      if (n_any > 0L) {
+        sprintf(
+          "%d row(s) have the type \"Any mean\" from the INSPECT-SR Consistency
+          Tester. Remove them from your file unless you know that their raw data
+          are whole numbers. Otherwise, they may be flagged even if they are
+          correct.",
+          n_any
+        )
+      },
+      if (n_other > 0L) {
+        sprintf(
+          "%d row(s) have the type \"%s\" from the INSPECT-SR Consistency Tester
+          but are tested as %s, so their results may be wrong. Upload them in a
+          separate file and choose %s.",
+          n_other,
+          other,
+          if (percent()) "percentages" else "means",
+          if (percent()) {
+            "\"Mean\" under \"Mean or percentage?\""
+          } else {
+            "\"Percentage\" under \"Mean or percentage?\", with GRIM or DEBIT"
+          }
+        )
+      }
+    )
+    htmltools::tagList(lapply(notes, \(note) {
+      tags$p(class = "text-warning-emphasis", paste("\u26a0", note))
+    }))
   })
 
   # Lost trailing zeros can't be detected, only suspected: a column whose
@@ -1180,59 +1243,49 @@ server <- function(input, output, session) {
   })
 
   # Basic analyses:
-  tested_df <- reactive({
+  tested <- reactive({
     # Forced here, not left as lazy arguments: evaluated inside scrutiny, a
     # validate() message is rethrown as a raw error instead of rendering.
+    name_test <- input$name_test
     method <- rounding_method()
     sd_meaning <- input$sd_meaning
-    ti <- mapper_input()
-    df <- ti$df
+    ti <- test_input()
     is_percent <- percent()
 
-    if (input$name_test == "DEBIT") {
+    if (name_test == "DEBIT" && !is_percent) {
       msg_error <- paste(
         "ERROR: DEBIT only works with means and SDs of binary data. If these are",
         "percentages, choose \"Percentage\" in the sidebar."
       )
       validate(
-        need(all(between(df$x, 0, 1)), msg_error),
-        need(all(between(df$sd, 0, 1)), msg_error)
+        need(all(between(ti$df$x, 0, 1)), msg_error),
+        need(all(between(ti$df$sd, 0, 1)), msg_error)
       )
     }
 
-    # Test for consistency using a mapping function
-    out <- switch(
-      input$name_test,
-      "GRIM" = grim_map(
-        df,
-        digits_x = ti$digits_x,
-        data_type = "integer",
-        x_meaning = if (is_percent) "percentage" else "mean",
-        rounding = method
-      ),
-      "GRIMMER" = grimmer_map(
-        df,
-        digits_x = ti$digits_x,
-        digits_sd = ti$digits_sd,
-        data_type = "integer",
-        sd_meaning = sd_meaning,
-        rounding = method
-      ),
-      "DEBIT" = debit_map(
-        df,
-        digits_x = ti$digits_x,
-        digits_sd = ti$digits_sd,
-        data_type = "integer",
-        sd_meaning = sd_meaning,
-        rounding = method
+    accepted <- test_accepted(seq_along(ti$case), \(rows) {
+      test_rows(input_rows(ti, rows), name_test, is_percent, sd_meaning, method)
+    })
+    refused <- mutate(accepted$refused, case = ti$case[row])
+    validate(need(
+      !is.null(accepted$result),
+      paste0(
+        "ERROR: ",
+        name_test,
+        " can't test any of the rows: ",
+        name_refused(refused$case, refused$reason),
+        "."
       )
-    )
+    ))
+    c(accepted$result, list(refused = refused))
   })
+
+  tested_df <- reactive(tested()$out)
 
   # One per case, or NULL if there is nothing to check
   bounds <- reactive({
     if (uses_bounds()) {
-      ti <- test_input()
+      ti <- mapper_input()
       check_bounds(
         tested_df(),
         ti$min,
@@ -1244,8 +1297,43 @@ server <- function(input, output, session) {
   })
 
   # One per case
-  uninformative <- reactive({
-    is_uninformative(tested_df(), input$sd_meaning, rounding_method())
+  uninformative <- reactive(tested()$uninformative)
+
+  # The setting for SDs applies to all rows, so a wrong one makes correct SDs look
+  # wrong. Only for DEBIT: in GRIMMER, wrong SDs often fit as population SDs, too.
+  output$population_sd_note <- renderUI({
+    if (input$name_test != "DEBIT" || input$sd_meaning != "sd_sample") {
+      return(NULL)
+    }
+    # If there is nothing to show, the table below says why.
+    tested <- tryCatch(tested(), error = \(e) NULL)
+    case <- tested$input$case[tested$out$consistency %in% FALSE]
+    if (length(case) == 0L) {
+      return(NULL)
+    }
+    # From before as_proportions(), where the kind of SD can matter, too
+    rows <- match(case, test_input()$case)
+    as_population <- test_rows(
+      input_rows(test_input(), rows),
+      "DEBIT",
+      percent(),
+      "sd_pop",
+      rounding_method()
+    )
+    n_fitting <- sum(as_population$out$consistency, na.rm = TRUE)
+    if (n_fitting == 0L) {
+      return(NULL)
+    }
+    tags$p(
+      class = "text-warning-emphasis",
+      sprintf(
+        "\u26a0 %d of %d inconsistent case(s) would be consistent if the SDs were
+        population SDs. Check the source: if it reported these, set \"SD reported
+        as\" in the sidebar to \"Population SD\", which applies to all rows.",
+        n_fitting,
+        length(case)
+      )
+    )
   })
 
   # What is shown and downloaded: values as reported, at their tested precision.
@@ -1261,19 +1349,51 @@ server <- function(input, output, session) {
       as_reported(mapper_input()$sd_in_points) |>
       format_after_upload() |>
       format_tested_values() |>
-      rename_after_testing(percent(), case = test_input()$case)
+      rename_after_testing(percent(), case = mapper_input()$case)
   })
 
   # On screen, with verdicts in words.
   results_display <- reactive(label_consistency(results_by_case()))
 
-  output$output_df <- DT::renderDT(long_table(results_display()))
+  output$output_df <- DT::renderDT(
+    long_table(results_display(), selection = "single")
+  )
+
+  # The selected row, and the results it was selected in. After a new test, the
+  # browser still reports the old selection until it has drawn the new table.
+  selection <- reactiveVal()
+  observeEvent(input$output_df_rows_selected, ignoreNULL = FALSE, {
+    row <- input$output_df_rows_selected
+    selection(if (!is.null(row)) list(row = row, tested = tested()))
+  })
+
+  # Only for one case at a time, because scrutiny takes a while to explain thousands.
+  output$explanation <- renderUI({
+    # If there is nothing to show, the table above says why.
+    tested <- tryCatch(tested(), error = \(e) NULL)
+    if (is.null(tested)) {
+      return(NULL)
+    }
+    row <- selection()$row
+    if (is.null(row) || !identical(selection()$tested, tested)) {
+      return("Select a row to see why it is consistent or inconsistent.")
+    }
+    shown <- results_display()[row, ]
+    div(
+      style = "max-height: 200px; overflow-y: auto;",
+      tags$p(tags$strong(paste0("Case ", shown$Case, ": ", shown$Consistency))),
+      lapply(explain_case(tested, row), tags$p)
+    )
+  })
 
   # The excluded rows travel with the summary, so that a downloaded rate
   # doesn't lose its denominator.
   df_audit <- reactive({
     df <- tested_df()
     out <- mutate(audit(df), excluded_rows = n_dropped())
+    if (nrow(tested()$refused) > 0L) {
+      out$refused_rows <- nrow(tested()$refused)
+    }
     # scrutiny's rates cover all cases. Those that can't fail say nothing, so
     # they would understate how much of what was tested is inconsistent.
     informative <- !uninformative() & !is.na(df$consistency)
@@ -1334,7 +1454,7 @@ server <- function(input, output, session) {
         ti$sd_in_points[inconsistent]
       )
     )
-    parts <- lapply(unname(groups), function(rows) {
+    disperse <- function(rows) {
       df <- ti$df[rows, ]
       dp_x <- ti$digits_x[rows[1L]]
       dp_sd <- ti$digits_sd[rows[1L]] # NULL for GRIM
@@ -1367,6 +1487,9 @@ server <- function(input, output, session) {
           rounding = method
         )
       ))
+      if (input$name_test == "DEBIT" && sd_meaning == "se") {
+        out$consistency <- out$consistency | fits_textbook_se(out, method)
+      }
       # `case` counts rows of what the mapper saw. It is left alone in
       # `out`, since `audit()` refuses edited output; `case` points it
       # back at the rows of the upload.
@@ -1376,15 +1499,36 @@ server <- function(input, output, session) {
         case = ti$case[rows[out$case]],
         sd_in_points = ti$sd_in_points[rows[1L]]
       )
-    })
-    parts <- Filter(\(part) nrow(part$out) > 0L, parts)
-    validate(need(length(parts) > 0L, msg_none))
+    }
+    # Values near the reported ones can be too large even if those are not.
+    accepted <- lapply(unname(groups), test_accepted, test = disperse)
+    refused <- bind_rows(lapply(accepted, `[[`, "refused")) |>
+      mutate(case = ti$case[row]) |>
+      arrange(case)
+    parts <- lapply(accepted, `[[`, "result")
+    parts <- Filter(\(part) NROW(part$out) > 0L, parts)
+    validate(need(
+      length(parts) > 0L,
+      if (nrow(refused) > 0L) refused_seq_message(refused) else msg_none
+    ))
     list(
+      refused = refused,
       out = lapply(parts, `[[`, "out"),
       uninformative = lapply(parts, `[[`, "uninformative"),
       case = lapply(parts, `[[`, "case"),
       sd_in_points = lapply(parts, `[[`, "sd_in_points")
     )
+  })
+
+  output$refused_seq_note <- renderUI({
+    # If there is nothing to show, the table below says why.
+    refused <- tryCatch(tested_seq_parts()$refused, error = \(e) NULL)
+    if (NROW(refused) > 0L) {
+      tags$p(
+        class = "text-warning-emphasis",
+        paste("\u26a0", refused_seq_message(refused))
+      )
+    }
   })
 
   # The bound table is for display and download only; the summary and plot
